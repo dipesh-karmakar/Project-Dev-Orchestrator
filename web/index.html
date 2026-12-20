@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project Dev Orchestrator</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <p class="eyebrow">LOCAL DEVELOPMENT TOOL</p>
+      <h1>Project Dev Orchestrator</h1>
+    </div>
+    <div id="connection" class="connection" role="status">Connecting…</div>
+  </header>
+  <main>
+    <nav class="tabs" aria-label="Dashboard sections">
+      <button class="tab active" data-view="issues" aria-current="page">Jira issues</button>
+      <button class="tab" data-view="runs">Agent runs <span id="run-count" class="count">0</span></button>
+    </nav>
+    <section id="issues-view" class="view">
+      <div class="section-heading">
+        <div>
+          <h2>Issues</h2>
+          <p>Assign a Jira bug to the local GitHub Copilot CLI.</p>
+        </div>
+        <button id="refresh" class="secondary">Refresh</button>
+      </div>
+      <div id="notice" class="notice" role="status" hidden></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th scope="col">Key</th>
+              <th scope="col">Issue</th>
+              <th scope="col">Status</th>
+              <th scope="col">Assignee</th>
+              <th scope="col">Agent run</th>
+              <th scope="col">Assign</th>
+            </tr>
+          </thead>
+          <tbody id="issue-rows">
+            <tr><td colspan="6" class="empty">Loading Jira issues…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+    <section id="runs-view" class="view" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>Agent runs</h2>
+          <p>Each run has its own status and captured output.</p>
+        </div>
+      </div>
+      <div class="run-layout">
+        <div id="run-tabs" class="run-tabs" role="tablist" aria-label="Issue run logs"></div>
+        <article id="run-detail" class="run-detail" aria-live="polite">
+          <p class="empty">Assign an issue to see its run here.</p>
+        </article>
+      </div>
+    </section>
+    <aside class="security-note">
+      <strong>Local-only:</strong> The dashboard binds to loopback. Assigning an issue only queues it;
+      an explicit approval is required before a branch is created and the agent starts. Copilot CLI
+      sends prompts and repository context to GitHub Copilot.
+    </aside>
+  </main>
+</body>
+</html>
