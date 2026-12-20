@@ -38,6 +38,7 @@ main { max-width: 1440px; margin: 0 auto; padding: 1.5rem clamp(1rem, 4vw, 3rem)
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
 .section-heading p { margin-top: .35rem; color: #626f86; font-size: .9rem; }
 button, select { font: inherit; }
+textarea { font: inherit; }
 button { cursor: pointer; }
 .secondary, .assign, .approve { border: 1px solid #0c66e4; border-radius: 5px; padding: .5rem .75rem; background: #fff; color: #0c66e4; }
 .secondary:hover, .assign:hover { background: #e9f2ff; }
@@ -45,6 +46,17 @@ button { cursor: pointer; }
 .approve:hover { background: #0055cc; }
 button:disabled { cursor: not-allowed; opacity: .55; }
 
+.jira-url-form, .jql-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: .5rem; align-items: start; margin-bottom: 1rem; }
+.jira-url-form > button, .jql-form > button { justify-self: start; }
+.jira-url-field { display: grid; gap: .35rem; }
+.jira-url-field label { font-size: .85rem; font-weight: 700; }
+.jira-url-field input { width: 100%; padding: .6rem; border: 1px solid #b3b9c4; border-radius: 5px; background: #fff; color: #172b4d; }
+.jira-url-field input:focus { border-color: #0c66e4; outline: 2px solid #85b8ff; outline-offset: 1px; }
+.jql-field { display: grid; gap: .35rem; }
+.jql-field label { font-size: .85rem; font-weight: 700; }
+.jql-field textarea { width: 100%; min-height: 4.5rem; resize: vertical; padding: .65rem; border: 1px solid #b3b9c4; border-radius: 5px; background: #fff; color: #172b4d; font: .85rem/1.45 ui-monospace, SFMono-Regular, Consolas, monospace; }
+.jql-field textarea:focus { border-color: #0c66e4; outline: 2px solid #85b8ff; outline-offset: 1px; }
+.jql-status { grid-column: 1 / -1; min-height: 1.2rem; color: #44546f; font-size: .85rem; }
 .notice { margin: 1rem 0; padding: .8rem 1rem; border: 1px solid #ffbdad; border-radius: 5px; background: #fff4f2; color: #ae2e24; white-space: pre-wrap; }
 .table-wrap { overflow-x: auto; border: 1px solid #dfe1e6; border-radius: 7px; background: #fff; }
 table { width: 100%; border-collapse: collapse; text-align: left; }
@@ -72,6 +84,23 @@ tr:last-child td { border-bottom: 0; }
 .run-head { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem; margin-bottom: .8rem; }
 .run-head h3 { margin-right: auto; }
 .run-meta { margin-bottom: .8rem; color: #626f86; font-size: .82rem; }
+.change-review { margin-bottom: 1rem; padding: .8rem; border: 1px solid #dfe1e6; border-radius: 5px; background: #f7f8fa; }
+.change-review h4 { margin: 0 0 .45rem; }
+.change-review .subtle + .subtle { margin-top: .35rem; }
+.review-actions { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid #dfe1e6; }
+.review-status { margin-bottom: .65rem; color: #44546f; font-size: .88rem; }
+.review-controls { display: flex; flex-wrap: wrap; gap: .5rem; }
+.revision-form { display: grid; gap: .5rem; margin-top: 1rem; }
+.revision-form[hidden] { display: none; }
+.revision-form label { font-size: .85rem; font-weight: 700; }
+.revision-form textarea { width: 100%; min-height: 6rem; resize: vertical; padding: .65rem; border: 1px solid #b3b9c4; border-radius: 5px; background: #fff; color: #172b4d; }
+.revision-form textarea:focus { border-color: #0c66e4; outline: 2px solid #85b8ff; outline-offset: 1px; }
+.revision-form button { justify-self: start; }
+.revision-status { min-height: 1.2rem; color: #44546f; font-size: .85rem; }
+.change-files { margin: .5rem 0; padding-left: 1.25rem; font: .8rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere; }
+.change-diff { margin-top: .6rem; }
+.change-diff summary { color: #0c66e4; cursor: pointer; font-weight: 700; }
+.change-diff-output { max-height: 45vh; overflow: auto; padding: .8rem; border-radius: 5px; background: #091e42; color: #deebff; font: .75rem/1.5 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-output { max-height: 55vh; overflow: auto; padding: 1rem; border-radius: 5px; background: #091e42; color: #deebff; font: .78rem/1.55 ui-monospace, SFMono-Regular, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
 .security-note { margin-top: 1.5rem; padding: .85rem 1rem; border-left: 4px solid #ffab00; background: #fff7d6; color: #533f04; font-size: .83rem; line-height: 1.5; }
 
@@ -79,5 +108,6 @@ tr:last-child td { border-bottom: 0; }
   .run-layout { grid-template-columns: 1fr; }
   .run-tabs { flex-direction: row; overflow-x: auto; }
   .run-tab { min-width: 160px; }
+  .jql-status { grid-column: auto; }
   th, td { padding: .6rem; }
 }

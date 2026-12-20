@@ -26,8 +26,29 @@
           <h2>Issues</h2>
           <p>Assign a Jira bug to the local GitHub Copilot CLI.</p>
         </div>
-        <button id="refresh" class="secondary">Refresh</button>
       </div>
+      <form id="jira-url-form" class="jira-url-form">
+        <div class="jira-url-field">
+          <label for="jira-base-url">Jira site URL</label>
+          <input id="jira-base-url" name="baseUrl" type="url" maxlength="255"
+            placeholder="https://your-site.atlassian.net" aria-describedby="jira-url-help" required>
+          <p id="jira-url-help" class="subtle">
+            Use the site root without <code>/jira/</code>. The URL is saved locally and used after restart.
+          </p>
+        </div>
+        <button id="jira-url-submit" class="secondary" type="submit">Connect and Save</button>
+        <p id="jira-url-status" class="jql-status" role="status" aria-live="polite"></p>
+      </form>
+      <form id="jql-form" class="jql-form">
+        <div class="jql-field">
+          <label for="jql-query">JQL query</label>
+          <textarea id="jql-query" name="jql" rows="3" maxlength="4096"
+            aria-describedby="jql-help" required></textarea>
+          <p id="jql-help" class="subtle">Enter a Jira Query Language expression to filter the issue list.</p>
+        </div>
+        <button id="jql-submit" class="secondary" type="submit">Execute JQL Query</button>
+        <p id="jql-status" class="jql-status" role="status" aria-live="polite"></p>
+      </form>
       <div id="notice" class="notice" role="status" hidden></div>
       <div class="table-wrap">
         <table>
@@ -42,7 +63,7 @@
             </tr>
           </thead>
           <tbody id="issue-rows">
-            <tr><td colspan="6" class="empty">Loading Jira issues…</td></tr>
+            <tr><td colspan="6" class="empty">Enter a JQL query and execute it to load issues.</td></tr>
           </tbody>
         </table>
       </div>

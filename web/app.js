@@ -1,11 +1,22 @@
 "use strict";
 
-const state = { issues: [], runs: [], selectedRunId: null, activeView: "issues" };
+const state = { issues: [], runs: [], selectedRunId: null, activeView: "issues", jql: null };
 const issueRows = document.querySelector("#issue-rows");
 const notice = document.querySelector("#notice");
+const jiraUrlForm = document.querySelector("#jira-url-form");
+const jiraUrlInput = document.querySelector("#jira-base-url");
+const jiraUrlSubmit = document.querySelector("#jira-url-submit");
+const jiraUrlStatus = document.querySelector("#jira-url-status");
+const jqlForm = document.querySelector("#jql-form");
+const jqlInput = document.querySelector("#jql-query");
+const jqlSubmit = document.querySelector("#jql-submit");
+const jqlStatus = document.querySelector("#jql-status");
 const runTabs = document.querySelector("#run-tabs");
 const runDetail = document.querySelector("#run-detail");
 let runDetailRequest = 0;
+let pendingRunDetail = null;
+let issueQueryVersion = 0;
+let jiraUrlSaved = false;
 
 function text(value) {
   return typeof value === "string" ? value : "";
@@ -53,7 +64,10 @@ function renderIssues() {
   issueRows.replaceChildren();
   if (state.issues.length === 0) {
     const row = element("tr");
-    const cell = element("td", "empty", "No Jira issues found for this project.");
+    const message = state.jql === null
+      ? "Enter a JQL query and execute it to load issues."
+      : "No Jira issues matched this JQL query.";
+    const cell = element("td", "empty", message);
     cell.colSpan = 6;
     row.append(cell);
     issueRows.append(row);
@@ -112,6 +126,11 @@ function renderRuns() {
   document.querySelector("#run-count").textContent = String(state.runs.length);
   runTabs.replaceChildren();
   if (state.runs.length === 0) {
+    state.selectedRunId = null;
+    runDetailRequest += 1;
+    pendingRunDetail = null;
+    runDetail.dataset.runId = "";
+    runDetail.dataset.updatedAt = "";
     runDetail.replaceChildren(element("p", "empty", "Assign an issue to see its run here."));
     return;
   }
@@ -134,25 +153,42 @@ function renderRuns() {
     runTabs.append(button);
   }
   const selected = state.runs.find((run) => run.id === state.selectedRunId);
-  renderRunDetail(selected);
-  if (selected) loadRunDetail(selected.id);
+  if (!selected) return;
+  if (runDetail.dataset.runId !== selected.id) {
+    renderRunDetail(selected);
+    loadRunDetail(selected.id, selected.updated_at);
+  } else if (runDetail.dataset.updatedAt !== selected.updated_at) {
+    loadRunDetail(selected.id, selected.updated_at);
+  }
 }
 
-async function loadRunDetail(runId) {
+async function loadRunDetail(runId, updatedAt) {
+  const version = `${runId}:${updatedAt}`;
+  if (pendingRunDetail === version) return;
+  pendingRunDetail = version;
   const request = ++runDetailRequest;
   try {
     const result = await api(`/api/runs/${encodeURIComponent(runId)}`);
     if (request === runDetailRequest && state.selectedRunId === runId) {
+      const currentRun = state.runs.find((run) => run.id === runId);
+      if (currentRun && currentRun.updated_at !== updatedAt) return;
       renderRunDetail(result.run);
     }
   } catch (error) {
     if (request === runDetailRequest && state.selectedRunId === runId) {
       runDetail.replaceChildren(element("p", "notice", error.message));
     }
+  } finally {
+    if (pendingRunDetail === version) pendingRunDetail = null;
   }
 }
 
 function renderRunDetail(run) {
+  const previousOutput = runDetail.querySelector(".log-output");
+  const sameRun = previousOutput?.dataset.runId === run?.id;
+  const previousScrollTop = sameRun ? previousOutput.scrollTop : 0;
+  const followLog = !sameRun
+    || previousOutput.scrollHeight - previousOutput.scrollTop - previousOutput.clientHeight <= 12;
   runDetail.replaceChildren();
   if (!run) return;
   const header = element("div", "run-head");
@@ -162,7 +198,10 @@ function renderRunDetail(run) {
     const approve = element("button", "approve", "Approve & start");
     approve.type = "button";
     approve.addEventListener("click", async () => {
-      if (!window.confirm(`Start GitHub Copilot CLI for ${run.issue_key}? It will edit a separate worktree.`)) return;
+      const target = run.worktree
+        ? `continue in the existing worktree on branch ${run.branch}`
+        : "edit a separate worktree";
+      if (!window.confirm(`Start GitHub Copilot CLI for ${run.issue_key}? It will ${target}.`)) return;
       approve.disabled = true;
       try {
         const result = await api(`/api/runs/${encodeURIComponent(run.id)}/approve`, { method: "POST" });
@@ -181,26 +220,197 @@ function renderRunDetail(run) {
     "run-meta",
     `${text(run.agent)} · branch ${text(run.branch)}${run.worktree ? ` · ${text(run.worktree)}` : ""}`,
   );
+  const review = element("section", "change-review");
+  review.append(element("h4", "", "Agent changes"));
+  const changes = run.changes;
+  if (!changes) {
+    review.append(element("p", "subtle", "Change review will be available when the agent run finishes."));
+  } else if (changes.unavailableReason) {
+    review.append(element("p", "subtle", changes.unavailableReason));
+  } else if (changes.files.length === 0) {
+    review.append(element("p", "subtle", "No file changes were found in this run's worktree."));
+  } else {
+    const testMessage = changes.testFilter
+      ? `Tests selected: ${changes.testFilter}.`
+      : "The focused test filter was not recorded for this run; see the log output.";
+    let outcome = "Review the changes left in this run's isolated worktree.";
+    if (run.status === "failed") {
+      outcome = "The run failed, but it left proposed changes in its isolated worktree. Review them before using them.";
+    } else if (run.status === "completed") {
+      outcome = changes.testFilter
+        ? `Focused verification passed for GoogleTest filter ${changes.testFilter}.`
+        : "The run completed, but its focused test filter was not recorded.";
+    } else if (run.status === "awaiting_approval") {
+      outcome = "This revision is waiting for approval and will continue in the existing worktree.";
+    }
+    review.append(element("p", "subtle", outcome));
+    review.append(element("p", "subtle", `Changed files: ${changes.files.length}. ${testMessage}`));
+    const fileList = element("ul", "change-files");
+    for (const file of changes.files) {
+      fileList.append(element("li", "", `${file.status} ${file.path}`));
+    }
+    review.append(fileList);
+    if (changes.outOfScope.length > 0) {
+      review.append(element("p", "notice", `Out-of-scope changes: ${changes.outOfScope.join(", ")}`));
+    }
+    if (changes.diff) {
+      const details = document.createElement("details");
+      details.className = "change-diff";
+      details.append(element("summary", "", "Review proposed patch"));
+      details.append(element("pre", "change-diff-output", changes.diff));
+      if (changes.diffTruncated) {
+        details.append(element("p", "subtle", "Patch preview truncated; inspect the worktree for the complete diff."));
+      }
+      review.append(details);
+    }
+  }
+  if (["completed", "failed"].includes(run.status) && run.worktree) {
+    const reviewActions = element("section", "review-actions");
+    const decisionStatus = element("p", "review-status");
+    decisionStatus.setAttribute("role", "status");
+    decisionStatus.setAttribute("aria-live", "polite");
+
+    if (run.review_status === "accepted") {
+      decisionStatus.textContent = "Fix accepted. Agent and test results remain unchanged.";
+      const reopen = element("button", "secondary", "Reopen review");
+      reopen.type = "button";
+      reopen.addEventListener("click", () => updateReviewDecision(run, "reopen", reopen));
+      reviewActions.append(decisionStatus, reopen);
+    } else {
+      decisionStatus.textContent = "Choose whether to accept this fix or request a revision.";
+      const controls = element("div", "review-controls");
+      const accept = element("button", "approve", "Accept fix");
+      accept.type = "button";
+      accept.addEventListener("click", () => updateReviewDecision(run, "accept", accept));
+      const requestChanges = element("button", "secondary", "Request changes");
+      requestChanges.type = "button";
+
+      const form = element("form", "revision-form");
+      form.id = `revision-form-${run.id}`;
+      form.hidden = true;
+      requestChanges.setAttribute("aria-controls", form.id);
+      requestChanges.setAttribute("aria-expanded", "false");
+      const label = element("label", "", "What should change?");
+      const feedback = document.createElement("textarea");
+      feedback.id = `revision-feedback-${run.id}`;
+      feedback.name = "feedback";
+      feedback.maxLength = 4000;
+      feedback.required = true;
+      feedback.rows = 4;
+      feedback.setAttribute("aria-describedby", `revision-help-${run.id}`);
+      label.htmlFor = feedback.id;
+      const help = element(
+        "p",
+        "subtle",
+        "After approval, the agent will continue on this same branch and worktree.",
+      );
+      help.id = `revision-help-${run.id}`;
+      const submit = element("button", "approve", "Send revision request");
+      submit.type = "submit";
+      const cancel = element("button", "secondary", "Cancel");
+      cancel.type = "button";
+      const formStatus = element("p", "revision-status");
+      formStatus.setAttribute("role", "status");
+      formStatus.setAttribute("aria-live", "polite");
+      form.append(label, feedback, help, submit, cancel, formStatus);
+
+      requestChanges.addEventListener("click", () => {
+        requestChanges.hidden = true;
+        requestChanges.setAttribute("aria-expanded", "true");
+        form.hidden = false;
+        feedback.focus();
+      });
+      cancel.addEventListener("click", () => {
+        form.reset();
+        formStatus.textContent = "";
+        form.hidden = true;
+        requestChanges.hidden = false;
+        requestChanges.setAttribute("aria-expanded", "false");
+        requestChanges.focus();
+      });
+      form.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const instructions = feedback.value.trim();
+        if (!instructions) {
+          formStatus.textContent = "Enter revision instructions before submitting.";
+          feedback.focus();
+          return;
+        }
+        submit.disabled = true;
+        formStatus.textContent = "Submitting revision request…";
+        try {
+          const result = await api(`/api/runs/${encodeURIComponent(run.id)}/revise`, {
+            method: "POST",
+            body: JSON.stringify({ feedback: instructions }),
+          });
+          state.selectedRunId = result.run.id;
+          await refresh();
+          setNotice("Revision requested. Approve it to continue in the same worktree.");
+        } catch (error) {
+          formStatus.textContent = error.message;
+          submit.disabled = false;
+        }
+      });
+
+      controls.append(accept, requestChanges);
+      reviewActions.append(decisionStatus, controls, form);
+    }
+    review.append(reviewActions);
+  }
   const output = element("pre", "log-output", text(run.log) || "Waiting for output…");
   output.setAttribute("aria-label", `Log output for ${text(run.issue_key)}`);
-  runDetail.append(header, meta, output);
-  output.scrollTop = output.scrollHeight;
+  output.dataset.runId = run.id;
+  runDetail.append(header, meta, review, output);
+  runDetail.dataset.runId = run.id;
+  runDetail.dataset.updatedAt = run.updated_at || "";
+  output.scrollTop = followLog
+    ? output.scrollHeight
+    : Math.min(previousScrollTop, output.scrollHeight - output.clientHeight);
+}
+
+async function updateReviewDecision(run, decision, button) {
+  button.disabled = true;
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(run.id)}/review`, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    });
+    state.selectedRunId = result.run.id;
+    await refresh();
+    setNotice(
+      decision === "accept"
+        ? "Review accepted. The agent result and test status are unchanged."
+        : "Review reopened. You can now accept the fix or request changes.",
+    );
+  } catch (error) {
+    setNotice(error.message);
+    button.disabled = false;
+  }
 }
 
 async function refresh() {
   setNotice("");
   try {
-    const [health, issueResult, runResult] = await Promise.all([
+    const [health, runResult] = await Promise.all([
       api("/api/health"),
-      api("/api/issues"),
       api("/api/runs"),
     ]);
     const connection = document.querySelector("#connection");
     connection.textContent = health.jiraConfigured ? "Jira connected" : "Jira needs configuration";
     connection.classList.toggle("ok", health.jiraConfigured);
     connection.classList.toggle("error", !health.jiraConfigured);
-    state.issues = issueResult.issues;
+    if (document.activeElement !== jiraUrlInput) {
+      jiraUrlInput.value = health.jiraBaseUrl;
+    }
     state.runs = runResult.runs;
+    const latestRuns = new Map();
+    for (const run of state.runs) {
+      if (!latestRuns.has(run.issue_key)) latestRuns.set(run.issue_key, run);
+    }
+    state.issues = state.issues.map((issue) => ({
+      ...issue,
+      run: latestRuns.get(issue.key),
+    }));
     renderIssues();
     renderRuns();
   } catch (error) {
@@ -220,6 +430,63 @@ async function refresh() {
   }
 }
 
+async function saveJiraBaseUrl(event) {
+  event.preventDefault();
+  jiraUrlSubmit.disabled = true;
+  jiraUrlStatus.textContent = "Verifying and saving Jira site…";
+  try {
+    const result = await api("/api/config/jira", {
+      method: "POST",
+      body: JSON.stringify({ baseUrl: jiraUrlInput.value.trim() }),
+    });
+    jiraUrlInput.value = result.jiraBaseUrl;
+    jiraUrlSaved = true;
+    jiraUrlSubmit.textContent = "Saved";
+    state.jql = null;
+    state.issues = [];
+    issueQueryVersion += 1;
+    jqlSubmit.disabled = false;
+    renderIssues();
+    jqlStatus.textContent = "Jira site updated. Execute a JQL query to load issues.";
+    jiraUrlStatus.textContent = "Jira site connected and saved locally.";
+    const connection = document.querySelector("#connection");
+    connection.textContent = "Jira connected";
+    connection.classList.add("ok");
+    connection.classList.remove("error");
+  } catch (error) {
+    jiraUrlStatus.textContent = error.message;
+  } finally {
+    jiraUrlSubmit.disabled = jiraUrlSaved;
+  }
+}
+
+async function executeJql(event) {
+  event.preventDefault();
+  const jql = jqlInput.value.trim();
+  const queryVersion = ++issueQueryVersion;
+  jqlSubmit.disabled = true;
+  jqlStatus.textContent = "Executing JQL query…";
+  try {
+    const result = await api("/api/issues/search", {
+      method: "POST",
+      body: JSON.stringify({ jql }),
+    });
+    if (queryVersion !== issueQueryVersion) return;
+    state.jql = result.jql;
+    state.issues = result.issues;
+    jqlInput.value = result.jql;
+    renderIssues();
+    jqlStatus.textContent = `${result.issues.length} issue${result.issues.length === 1 ? "" : "s"} found.`;
+    await loadRunsOnly();
+  } catch (error) {
+    if (queryVersion === issueQueryVersion) jqlStatus.textContent = error.message;
+  } finally {
+    if (queryVersion === issueQueryVersion) {
+      jqlSubmit.disabled = false;
+    }
+  }
+}
+
 async function loadRunsOnly() {
   try {
     const result = await api("/api/runs");
@@ -233,7 +500,9 @@ async function loadRunsOnly() {
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => showView(tab.dataset.view));
 });
-document.querySelector("#refresh").addEventListener("click", refresh);
+jiraUrlForm.addEventListener("submit", saveJiraBaseUrl);
+jqlForm.addEventListener("submit", executeJql);
+renderIssues();
 
 refresh();
 window.setInterval(refresh, 3000);
