@@ -69,19 +69,20 @@ tabs.
   proposed code changes; review the patch and focused test output before using
   them.
 - The agent cannot commit or push through the app's CLI permission rules.
-- After acceptance and passing focused verification, **Publish accepted fix**
-  commits the reviewed files on the issue branch, pushes that branch to
-  `origin`, and creates or reuses its GitHub pull request with the Jira issue
-  key and link. The agent itself still cannot commit or push. Each later
-  accepted revision must be published again before it can be built.
-- After the accepted revision is published, **Trigger Jenkins build** queues
-  the corresponding Jenkins multibranch branch job. The dashboard tracks its
-  queue, build URL, result, and exact commit SHA. Status refreshes while that
-  run is selected in the dashboard. A Jenkins SUCCESS is accepted only when its
-  reported Git SCM revision matches the commit SHA that was published; missing
-  or mismatched revision metadata is reported as a failed verification. Jenkins
-  access is optional and configured with environment variables and an OS
+- After acceptance and passing focused verification, **Push accepted branch**
+  commits the reviewed files on the issue branch and pushes it to `origin`.
+  This does not create a pull request. The agent itself still cannot commit or
+  push. Each later accepted revision must be pushed again before it can be
+  built.
+- The **Jenkins builds** page has one build button and status. With the default
+  target it triggers a regular Pipeline job, which builds the latest revision
+  configured in Jenkins. Selecting a branch instead triggers that branch's
+  discovered multibranch job. These builds do not require a pull request or a
+  Jenkins webhook. Jenkins access is optional and configured with an OS
   keyring token.
+- Creating or updating a GitHub pull request is a separate, optional action
+  from the accepted run's publishing step. The PR includes the Jira issue key
+  and link.
 - The dashboard binds to `127.0.0.1`; it does not expose a network listener.
 
 This is an early prototype, not a production service. It has no user accounts,
@@ -99,8 +100,8 @@ local machine.
 - GitHub Copilot CLI installed and authenticated for agent runs.
 - Jira Cloud API token stored in the local OS keyring.
 - On Linux, `secret-tool` from the `libsecret-tools` package.
-- Optional: Jenkins HTTPS URL, a multibranch pipeline job, and a Jenkins API
-  token with permission to read and build the matching branch job.
+- Optional: Jenkins HTTPS URL, a regular Pipeline job and/or a multibranch
+  pipeline job, and a Jenkins API token with permission to read and build them.
 
 ## Configure
 
@@ -114,6 +115,7 @@ export JIRA_EMAIL="your-jira-account@example.com"
 export SOURCE_REPO_PATH="/absolute/path/to/TestRepoBubbleSort"
 export SOURCE_BASE_REF="main"
 export JENKINS_URL="https://jenkins.example.com"
+export JENKINS_PIPELINE_JOB_PATH="job/folder/job/base-pipeline"
 export JENKINS_MULTIBRANCH_JOB_PATH="job/folder/job/TestRepoBubbleSort"
 export JENKINS_USERNAME="your-jenkins-user"
 ```
@@ -170,18 +172,39 @@ attachments, and add comments. The app uses Jira REST API v3 with HTTP Basic
 authentication (account email + API token).
 Treat the token like a password: do not put it directly in command arguments or
 share verbose `curl` output, which can expose the `Authorization` header. If a
-token is exposed, revoke it and store a replacement in the keyring. The app
-validates credentials before searching; restart it after replacing a token
-because the Jira client caches credentials for the life of the process.
+token is exposed, revoke it and store a replacement in the keyring.
 
-Jenkins configuration is optional. `JENKINS_MULTIBRANCH_JOB_PATH` is the
-multibranch job path as Jenkins segments, for example
+You can also configure credentials in **Project configuration**. Enter the
+Jira site URL and API token in the Jira connection card, then choose
+**Verify & Save**. The app validates the token before saving it to the OS
+keyring; the token is never stored in SQLite, browser storage, logs, or the
+configuration response. Leave the token field blank to use the existing
+keyring token. Jira email and project key remain environment-configured.
+Replacing a token through the UI takes effect immediately; a manual keyring
+replacement requires restarting the dashboard because the Jira client caches
+the current token.
+
+Jenkins configuration is optional. Use the **Jenkins connection** card to enter
+the URL, optional regular Pipeline and multibranch job paths, username, and API
+token, then choose **Verify & Save**. The regular Pipeline path powers the
+default latest build. The multibranch path populates the optional branch
+dropdown. Both paths can be left blank; verification then checks the Jenkins
+identity endpoint. Supplied paths are checked through their Jenkins API
+endpoints. Verification never queues a build and does not prove that the
+account has build permission. The URL, job paths, and username are stored in
+the local settings database, while the token is stored only in the OS keyring.
+Leave the token blank to use the existing keyring token. Values saved in the
+UI override the corresponding Jenkins environment variables on future launches.
+
+`JENKINS_PIPELINE_JOB_PATH` is the regular Pipeline job path, and
+`JENKINS_MULTIBRANCH_JOB_PATH` is the multibranch job path, each as Jenkins
+segments, for example
 `job/folder/job/TestRepoBubbleSort`; do not include the branch segment. The app
-appends the issue branch as the branch job, safely URL-encoding its `/`. Jenkins
-must discover the pushed branch before the build can be triggered, and its Git
-SCM plugin must expose the checked-out SHA in the build API response. Use an
-HTTPS Jenkins URL; HTTP is accepted only for localhost. Store a Jenkins API token
-interactively in the OS keyring under the username configured in
+uses the regular Pipeline job for the base build. For a selected branch, it
+targets the corresponding multibranch child job and safely URL-encodes `/`;
+Jenkins must have discovered that branch. Use an HTTPS Jenkins URL; HTTP is
+accepted only for localhost. As an alternative to the UI, store a Jenkins API
+token interactively in the OS keyring under the username configured in
 `JENKINS_USERNAME`:
 
 ```sh
@@ -195,14 +218,15 @@ unset JENKINS_TOKEN
 ```
 
 Authenticate GitHub CLI with `gh auth login`, then configure Git to use that
-authentication for pushes with `gh auth setup-git`. The dashboard uses `gh` to
-create or reuse the pull request and Git to push only after the user explicitly
-selects **Publish accepted fix**. It does not publish runs with failed focused
-verification. Jenkins is separately triggered by the user; the configured job
-must build the published branch. The current Bubble Sort `Jenkinsfile` runs the
-software quality gate only; it does not define hardware tests. Add and validate
-a hardware-specific Jenkins stage/agent before treating a build result as
-hardware validation.
+authentication for pushes with `gh auth setup-git`. Git pushes the accepted
+branch only after the user explicitly selects **Push accepted branch to
+GitHub**. A separate action can create or update its pull request. Open
+**Jenkins builds** at any time to trigger the default Pipeline or choose a
+discovered branch; neither a PR nor a Jenkins webhook is required. LoopRunner
+does not push runs with failed focused verification. The
+current Bubble Sort `Jenkinsfile` runs the software quality gate only; it does
+not define hardware tests. Add and validate a hardware-specific Jenkins
+stage/agent before treating a build result as hardware validation.
 
 ## Run
 
@@ -213,7 +237,7 @@ python3 app.py
 
 Open <http://127.0.0.1:8765>. In **Project configuration**, enter the absolute
 path to the local Git checkout in **Source repository** and select
-**Verify & Save**. Enter a Jira site URL and select **Connect & Save** to verify
+**Verify & Save**. Enter a Jira site URL and select **Verify & Save** to verify
 and persist the site. In **Issue tracking**, enter a JQL expression and select
 **Search issues**; then choose an agent and select **Assign**. Open
 **Agent runs**, review the selected issue, and choose **Approve & start** to
@@ -223,9 +247,13 @@ punctuation-free key followed by an underscore (for example, `BS4_` for
 `BS-4`), leaving existing test names intact; only those tagged cases will be
 executed by the orchestrator. Review the changed-file list and patch preview in
 the run detail, even when the run reports failure. After a successful run,
-accept the fix, publish it as a GitHub pull request, then trigger its Jenkins
-branch build from the same run detail. The PR title and body identify and link
-the Jira issue, allowing Jira/GitHub development integrations to associate it.
+accept the fix to open the focused publishing step. Push the accepted branch
+there if needed; creating a PR is optional and available separately. Open
+**Jenkins builds** at any time to trigger the base Pipeline or select a
+discovered branch, then read the build status on that page. Use **Back to run
+details** to return to the patch and logs. The PR title and body identify and
+link the Jira issue, allowing Jira/GitHub development integrations to
+associate it.
 
 Runtime state and logs are stored outside the source repository under
 `~/.local/state/project-dev-orchestrator/runs.sqlite3`. Worktrees are stored
@@ -254,7 +282,8 @@ python3 -m py_compile app.py tests/test_app.py
   orchestrator independently builds the test runner and runs only the tests
   tagged for that Jira issue. Git commits and pushes are performed by the
   orchestrator only after the user explicitly accepts the passing fix and
-  selects **Publish accepted fix**.
+  selects **Push accepted branch to GitHub**; pull request creation and Jenkins
+  builds are separate user actions.
 - Copilot CLI sends prompts and relevant repository context to GitHub Copilot.
 - Only GitHub Copilot CLI is implemented in v1. Add other agents through
   explicitly configured adapters rather than arbitrary commands from the UI.

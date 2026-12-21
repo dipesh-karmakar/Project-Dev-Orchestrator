@@ -71,6 +71,54 @@ class AppError(Exception):
         self.status = status
 
 
+JIRA_KEYRING_SERVICE = "project-dev-orchestrator"
+JENKINS_KEYRING_SERVICE = "project-dev-orchestrator-jenkins"
+
+
+def normalize_api_token(value: Any, service_name: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise AppError(f"{service_name} API token must be text.")
+    if len(value) > 8192 or any(character in value for character in ("\0", "\r", "\n")):
+        raise AppError(f"{service_name} API token has an invalid format.")
+    token = value.strip()
+    return token or None
+
+
+def store_keyring_secret(service: str, account: str, token: str, label: str) -> None:
+    secret_tool = shutil.which("secret-tool")
+    if secret_tool is None:
+        raise AppError(
+            "The GNOME keyring helper 'secret-tool' is missing. Install libsecret-tools.",
+            503,
+        )
+    try:
+        result = subprocess.run(
+            [
+                secret_tool,
+                "store",
+                f"--label={label}",
+                "service",
+                service,
+                "account",
+                account,
+            ],
+            input=f"{token}\n",
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        raise AppError("Could not save the API token to the OS keyring.", 503) from None
+    if result.returncode != 0:
+        raise AppError(
+            "The OS keyring did not save the API token. Check that the keyring is unlocked.",
+            503,
+        )
+
+
 def normalize_jira_base_url(value: str) -> str:
     if not isinstance(value, str):
         raise AppError("JIRA_BASE_URL must be text.")
@@ -122,6 +170,40 @@ def normalize_jenkins_base_url(value: str) -> str:
     ):
         raise AppError("JENKINS_URL must be a valid HTTPS URL (HTTP is allowed only on localhost).")
     return f"{parsed_url.scheme}://{parsed_url.netloc.lower()}{parsed_url.path.rstrip('/')}"
+
+
+def normalize_jenkins_job_path(value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise AppError("A Jenkins job path is required.")
+    path_segments = value.strip("/").split("/")
+    if (
+        len(path_segments) < 2
+        or len(path_segments) % 2 != 0
+        or any(
+            segment in {"", ".", ".."}
+            or not re.fullmatch(r"[A-Za-z0-9._~ -]+", segment)
+            for segment in path_segments
+        )
+        or any(path_segments[index] != "job" for index in range(0, len(path_segments), 2))
+    ):
+        raise AppError(
+            "The Jenkins path must look like 'job/folder/job/project', without a branch segment."
+        )
+    return "/".join(path_segments)
+
+
+def normalize_jenkins_username(value: str) -> str:
+    if not isinstance(value, str):
+        raise AppError("Jenkins username must be text.")
+    username = value.strip()
+    if (
+        not username
+        or len(username) > 255
+        or ":" in username
+        or any(ord(character) < 32 or ord(character) == 127 for character in username)
+    ):
+        raise AppError("Enter a valid Jenkins username.")
+    return username
 
 
 def normalize_source_repo_path(value: str) -> Path:
@@ -181,6 +263,7 @@ class Config:
     port: int
     jenkins_url: str = ""
     jenkins_multibranch_job_path: str = ""
+    jenkins_pipeline_job_path: str = ""
     jenkins_username: str = ""
 
     @classmethod
@@ -204,6 +287,7 @@ class Config:
         host = os.environ.get("ORCHESTRATOR_HOST", "127.0.0.1").strip()
         jenkins_url = os.environ.get("JENKINS_URL", "").strip()
         jenkins_job_path = os.environ.get("JENKINS_MULTIBRANCH_JOB_PATH", "").strip()
+        jenkins_pipeline_path = os.environ.get("JENKINS_PIPELINE_JOB_PATH", "").strip()
         jenkins_username = os.environ.get("JENKINS_USERNAME", "").strip()
         try:
             port = int(os.environ.get("ORCHESTRATOR_PORT", "8765"))
@@ -215,21 +299,15 @@ class Config:
         if jenkins_url:
             jenkins_url = normalize_jenkins_base_url(jenkins_url)
         if jenkins_job_path:
-            path_segments = jenkins_job_path.strip("/").split("/")
-            if (
-                len(path_segments) < 2
-                or len(path_segments) % 2 != 0
-                or any(
-                    segment in {"", ".", ".."}
-                    or not re.fullmatch(r"[A-Za-z0-9._~ -]+", segment)
-                    for segment in path_segments
-                )
-                or any(path_segments[index] != "job" for index in range(0, len(path_segments), 2))
-            ):
-                raise AppError(
-                    "JENKINS_MULTIBRANCH_JOB_PATH must be a Jenkins job path such as "
-                    "'job/folder/job/project'."
-                )
+            try:
+                jenkins_job_path = normalize_jenkins_job_path(jenkins_job_path)
+            except AppError as exc:
+                raise AppError(f"JENKINS_MULTIBRANCH_JOB_PATH is invalid: {exc}") from exc
+        if jenkins_pipeline_path:
+            try:
+                jenkins_pipeline_path = normalize_jenkins_job_path(jenkins_pipeline_path)
+            except AppError as exc:
+                raise AppError(f"JENKINS_PIPELINE_JOB_PATH is invalid: {exc}") from exc
         if project_key and not PROJECT_KEY_RE.fullmatch(project_key):
             raise AppError("JIRA_PROJECT_KEY must contain only uppercase letters and digits.")
         if host != "127.0.0.1":
@@ -254,6 +332,7 @@ class Config:
             port=port,
             jenkins_url=jenkins_url,
             jenkins_multibranch_job_path=jenkins_job_path.strip("/"),
+            jenkins_pipeline_job_path=jenkins_pipeline_path,
             jenkins_username=jenkins_username,
         )
 
@@ -302,7 +381,7 @@ class JiraClient:
                         secret_tool,
                         "lookup",
                         "service",
-                        "project-dev-orchestrator",
+                        JIRA_KEYRING_SERVICE,
                         "account",
                         self.config.jira_email,
                     ],
@@ -328,10 +407,13 @@ class JiraClient:
         query: dict[str, str] | None = None,
         *,
         base_url: str | None = None,
+        api_token: str | None = None,
     ) -> dict[str, Any]:
         if not self.config.jira_base_url or not self.config.jira_project_key:
             raise AppError("Set JIRA_BASE_URL and JIRA_PROJECT_KEY before connecting Jira.", 503)
-        token = self._get_token()
+        if not self.config.jira_email:
+            raise AppError("Set JIRA_EMAIL before connecting Jira.", 503)
+        token = api_token if api_token is not None else self._get_token()
         request_base_url = normalize_jira_base_url(base_url or self.config.jira_base_url)
         url = f"{request_base_url}{path}"
         if query:
@@ -507,7 +589,10 @@ class JiraClient:
     def default_jql(self) -> str:
         return f'project = "{self.config.jira_project_key}" ORDER BY created DESC'
 
-    def validate_credentials(self) -> None:
+    def validate_credentials(self, api_token: str | None = None) -> None:
+        if api_token is not None:
+            self._request_json("/rest/api/3/myself", api_token=api_token)
+            return
         if not self._authentication_validated:
             with self._authentication_lock:
                 if not self._authentication_validated:
@@ -748,12 +833,26 @@ class JenkinsClient:
         self._token_lock = threading.Lock()
 
     @property
+    def connection_configured(self) -> bool:
+        return bool(self.config.jenkins_url and self.config.jenkins_username)
+
+    @property
     def configured(self) -> bool:
         return bool(
-            self.config.jenkins_url
-            and self.config.jenkins_multibranch_job_path
-            and self.config.jenkins_username
+            self.connection_configured
+            and (
+                self.config.jenkins_pipeline_job_path
+                or self.config.jenkins_multibranch_job_path
+            )
         )
+
+    @property
+    def pipeline_builds_configured(self) -> bool:
+        return bool(self.connection_configured and self.config.jenkins_pipeline_job_path)
+
+    @property
+    def branch_builds_configured(self) -> bool:
+        return bool(self.connection_configured and self.config.jenkins_multibranch_job_path)
 
     def _get_token(self) -> str:
         if self._token:
@@ -776,7 +875,7 @@ class JenkinsClient:
                         secret_tool,
                         "lookup",
                         "service",
-                        "project-dev-orchestrator-jenkins",
+                        JENKINS_KEYRING_SERVICE,
                         "account",
                         self.config.jenkins_username,
                     ],
@@ -802,8 +901,9 @@ class JenkinsClient:
         *,
         method: str = "GET",
         timeout: int = 20,
+        api_token: str | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
-        token = self._get_token()
+        token = api_token if api_token is not None else self._get_token()
         credential = base64.b64encode(
             f"{self.config.jenkins_username}:{token}".encode("utf-8")
         ).decode("ascii")
@@ -820,6 +920,16 @@ class JenkinsClient:
             with urlopen(request, timeout=timeout) as response:
                 return response.status, dict(response.headers.items()), response.read()
         except HTTPError as exc:
+            if exc.code == 401:
+                raise AppError(
+                    "Jenkins returned HTTP 401 Unauthorized. Check the Jenkins username and API token.",
+                    502,
+                ) from exc
+            if exc.code == 403:
+                raise AppError(
+                    "Jenkins returned HTTP 403 Forbidden. Check the account's permission to read the requested Jenkins resource.",
+                    502,
+                ) from exc
             raise AppError(f"Jenkins returned HTTP {exc.code} for the requested operation.", 502) from exc
         except (URLError, TimeoutError, OSError) as exc:
             raise AppError(f"Could not connect to Jenkins: {exc.reason if isinstance(exc, URLError) else exc}", 502) from exc
@@ -830,6 +940,14 @@ class JenkinsClient:
             quote(segment, safe="") for segment in self.config.jenkins_multibranch_job_path.split("/")
         )
         return f"{base_url}/{job_path}/job/{quote(branch, safe='')}"
+
+    def _pipeline_url(self) -> str:
+        base_url = self.config.jenkins_url.rstrip("/")
+        job_path = "/".join(
+            quote(segment, safe="")
+            for segment in self.config.jenkins_pipeline_job_path.split("/")
+        )
+        return f"{base_url}/{job_path}"
 
     def _validate_server_url(self, url: str) -> str:
         base_url = urlparse(self.config.jenkins_url)
@@ -847,8 +965,8 @@ class JenkinsClient:
             raise AppError("Jenkins returned a queue or build URL outside the configured server.", 502)
         return candidate.geturl()
 
-    def _get_json(self, url: str) -> dict[str, Any]:
-        _, _, body = self._authorized_request(url)
+    def _get_json(self, url: str, *, api_token: str | None = None) -> dict[str, Any]:
+        _, _, body = self._authorized_request(url, api_token=api_token)
         try:
             result = json.loads(body)
         except (json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -857,12 +975,104 @@ class JenkinsClient:
             raise AppError("Jenkins returned a malformed JSON response.", 502)
         return result
 
+    def validate_credentials(self, api_token: str | None = None) -> None:
+        if not self.connection_configured:
+            raise AppError(
+                "Set the Jenkins URL and username before connecting.",
+                503,
+            )
+        has_pipeline_path = bool(self.config.jenkins_pipeline_job_path)
+        has_multibranch_path = bool(self.config.jenkins_multibranch_job_path)
+        if not has_pipeline_path and not has_multibranch_path:
+            identity = self._get_json(
+                f"{self.config.jenkins_url.rstrip('/')}/whoAmI/api/json"
+                "?tree=name,authenticated",
+                api_token=api_token,
+            )
+            if identity.get("authenticated") is not True:
+                raise AppError("Jenkins did not authenticate the configured user.", 502)
+            if identity.get("name") != self.config.jenkins_username:
+                raise AppError("Jenkins authenticated a different user.", 502)
+            return
+        for job_url in (
+            self._pipeline_url() if has_pipeline_path else "",
+            self._job_url_for_path(self.config.jenkins_multibranch_job_path)
+            if has_multibranch_path
+            else "",
+        ):
+            if not job_url:
+                continue
+            job = self._get_json(f"{job_url}/api/json?tree=name,url", api_token=api_token)
+            if not isinstance(job.get("name"), str) or not job["name"]:
+                raise AppError("Jenkins returned incomplete job details.", 502)
+            if job.get("url"):
+                if not isinstance(job["url"], str):
+                    raise AppError("Jenkins returned an invalid job URL.", 502)
+                self._validate_server_url(job["url"])
+
+    def _job_url_for_path(self, job_path_value: str) -> str:
+        job_path = "/".join(
+            quote(segment, safe="") for segment in job_path_value.split("/")
+        )
+        return f"{self.config.jenkins_url.rstrip('/')}/{job_path}"
+
+    def trigger_pipeline_build(self) -> str:
+        if not self.pipeline_builds_configured:
+            raise AppError(
+                "Configure a Jenkins regular Pipeline job path before triggering a base build.",
+                503,
+            )
+        job_url = self._pipeline_url()
+        job = self._get_json(f"{job_url}/api/json?tree=name,url,_class")
+        if job.get("_class") != "org.jenkinsci.plugins.workflow.job.WorkflowJob":
+            raise AppError(
+                "The configured base job is not a regular Jenkins Pipeline job.",
+                409,
+            )
+        _, headers, _ = self._authorized_request(f"{job_url}/build", method="POST")
+        location = next(
+            (value for key, value in headers.items() if key.lower() == "location"),
+            "",
+        )
+        if not location:
+            raise AppError("Jenkins accepted no queue location for the build request.", 502)
+        return self._validate_server_url(location)
+
+    def list_multibranch_branches(self) -> list[str]:
+        if not self.branch_builds_configured:
+            raise AppError(
+                "Configure a Jenkins multibranch job path to list branches.",
+                503,
+            )
+        response = self._get_json(
+            f"{self._job_url_for_path(self.config.jenkins_multibranch_job_path)}"
+            "/api/json?tree=jobs[name]"
+        )
+        jobs = response.get("jobs")
+        if not isinstance(jobs, list):
+            raise AppError("Jenkins returned an invalid multibranch jobs list.", 502)
+        branches: list[str] = []
+        for job in jobs:
+            if not isinstance(job, dict):
+                raise AppError("Jenkins returned an invalid multibranch job entry.", 502)
+            name = job.get("name")
+            if not isinstance(name, str) or not name or len(name) > 255 or any(
+                ord(character) < 32 or ord(character) == 127 for character in name
+            ):
+                raise AppError("Jenkins returned an invalid branch name.", 502)
+            branches.append(name)
+        return sorted(set(branches), key=str.casefold)
+
     def trigger_branch_build(self, branch: str) -> str:
-        if not self.configured:
+        if not self.branch_builds_configured:
             raise AppError(
                 "Configure JENKINS_URL, JENKINS_MULTIBRANCH_JOB_PATH, and JENKINS_USERNAME first.",
                 503,
             )
+        if not isinstance(branch, str) or not branch.strip() or len(branch) > 255 or any(
+            ord(character) < 32 or ord(character) == 127 for character in branch
+        ):
+            raise AppError("Select a valid Jenkins branch.", 400)
         job_url = self._job_url(branch)
         self._get_json(f"{job_url}/api/json?tree=name,url")
         _, headers, _ = self._authorized_request(f"{job_url}/build", method="POST")
@@ -902,7 +1112,7 @@ class JenkinsClient:
     def refresh_build(
         self,
         queue_url: str,
-        expected_commit_sha: str,
+        expected_commit_sha: str | None,
         build_url: str = "",
     ) -> dict[str, Any]:
         build_tree = urlencode(
@@ -942,7 +1152,9 @@ class JenkinsClient:
         if build.get("building") is True:
             status = "running"
         elif result == "SUCCESS":
-            if not actual_commit_sha:
+            if expected_commit_sha is None:
+                status = "completed"
+            elif not actual_commit_sha:
                 status = "failed"
                 result = "COMMIT_UNVERIFIED"
             elif actual_commit_sha != expected_commit_sha.lower():
@@ -1080,6 +1292,27 @@ class RunStore:
                     value TEXT NOT NULL
                 )
                 """
+            )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS manual_jenkins_builds (
+                    id TEXT PRIMARY KEY,
+                    target TEXT NOT NULL,
+                    branch TEXT NOT NULL DEFAULT '',
+                    queue_url TEXT NOT NULL,
+                    build_url TEXT NOT NULL DEFAULT '',
+                    build_number INTEGER,
+                    status TEXT NOT NULL,
+                    result TEXT NOT NULL DEFAULT '',
+                    actual_commit_sha TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS manual_jenkins_created "
+                "ON manual_jenkins_builds(created_at DESC)"
             )
 
     @staticmethod
@@ -1507,6 +1740,19 @@ class RunStore:
                 (key, value),
             )
 
+    def set_settings(self, values: dict[str, str]) -> None:
+        if any(
+            not isinstance(key, str) or not isinstance(value, str)
+            for key, value in values.items()
+        ):
+            raise AppError("Configuration settings must be text.", 500)
+        with closing(self._connect()) as connection, connection:
+            connection.executemany(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                list(values.items()),
+            )
+
     def backfill_source_repo_paths(self, source_repo_path: str) -> None:
         with closing(self._connect()) as connection, connection:
             connection.execute(
@@ -1520,6 +1766,100 @@ class RunStore:
                 "SELECT 1 FROM runs WHERE status IN ('awaiting_approval', 'running') LIMIT 1"
             ).fetchone()
         return row is not None
+
+    def has_active_jenkins_builds(self) -> bool:
+        with closing(self._connect()) as connection, connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM runs WHERE jenkins_status IN ('queued', 'running')
+                UNION ALL
+                SELECT 1 FROM manual_jenkins_builds WHERE status IN ('queued', 'running')
+                LIMIT 1
+                """
+            ).fetchone()
+        return row is not None
+
+    def has_active_manual_jenkins_build(self, target: str, branch: str = "") -> bool:
+        with closing(self._connect()) as connection, connection:
+            row = connection.execute(
+                """
+                SELECT 1 FROM manual_jenkins_builds
+                WHERE target = ? AND branch = ? AND status IN ('queued', 'running')
+                LIMIT 1
+                """,
+                (target, branch),
+            ).fetchone()
+        return row is not None
+
+    def create_manual_jenkins_build(
+        self,
+        target: str,
+        branch: str,
+        queue_url: str,
+    ) -> dict[str, Any]:
+        build_id = uuid.uuid4().hex
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                """
+                INSERT INTO manual_jenkins_builds
+                    (id, target, branch, queue_url, status, created_at, updated_at)
+                VALUES (?, ?, ?, ?, 'queued', ?, ?)
+                """,
+                (build_id, target, branch, queue_url, now, now),
+            )
+            row = connection.execute(
+                "SELECT * FROM manual_jenkins_builds WHERE id = ?",
+                (build_id,),
+            ).fetchone()
+        if row is None:
+            raise AppError("Could not save the Jenkins build request.", 500)
+        return dict(row)
+
+    def list_manual_jenkins_builds(self, limit: int = 20) -> list[dict[str, Any]]:
+        with closing(self._connect()) as connection, connection:
+            rows = connection.execute(
+                """
+                SELECT * FROM manual_jenkins_builds
+                WHERE status IN ('queued', 'running')
+                   OR id IN (
+                       SELECT id FROM manual_jenkins_builds
+                       ORDER BY created_at DESC LIMIT ?
+                   )
+                ORDER BY created_at DESC
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def update_manual_jenkins_build(
+        self,
+        build_id: str,
+        **values: Any,
+    ) -> dict[str, Any]:
+        allowed = {
+            "build_url",
+            "build_number",
+            "status",
+            "result",
+            "actual_commit_sha",
+        }
+        if not values or set(values) - allowed:
+            raise AppError("Invalid Jenkins build status update.", 500)
+        assignments = ", ".join(f"{key} = ?" for key in values)
+        parameters = [*values.values(), datetime.now(timezone.utc).isoformat(), build_id]
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                f"UPDATE manual_jenkins_builds SET {assignments}, updated_at = ? WHERE id = ?",
+                parameters,
+            )
+            row = connection.execute(
+                "SELECT * FROM manual_jenkins_builds WHERE id = ?",
+                (build_id,),
+            ).fetchone()
+        if row is None:
+            raise AppError("Jenkins build status refers to an unknown build.", 404)
+        return dict(row)
 
 
 class AgentRunner:
@@ -1762,7 +2102,7 @@ class AgentRunner:
             raise AppError("GitHub returned an invalid pull request URL.", 502)
         return value
 
-    def publish_accepted_fix(self, run_id: str) -> dict[str, Any]:
+    def push_accepted_branch(self, run_id: str) -> dict[str, Any]:
         with self._lock:
             run = self.store.get_run(run_id)
             if run is None:
@@ -1873,6 +2213,50 @@ class AgentRunner:
                     502,
                 )
 
+            self.store.set_github_publication(
+                run_id,
+                published_sha,
+                "",
+                int(run.get("revision_count", 0)),
+            )
+            self.store.append_log(
+                run_id,
+                f"\nPushed accepted branch commit {published_sha[:12]} to origin.\n",
+            )
+            updated = self.store.get_run(run_id)
+            if updated is None:
+                raise AppError("Could not load the pushed branch state.", 500)
+            return updated
+
+    def create_github_pull_request(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise AppError("Run not found.", 404)
+            if run["status"] != "completed" or run.get("review_status") != "accepted":
+                raise AppError(
+                    "Only an accepted fix with passing focused verification can create a pull request.",
+                    409,
+                )
+            if (
+                not run.get("github_commit_sha")
+                or int(run.get("github_published_revision", -1))
+                != int(run.get("revision_count", 0))
+            ):
+                raise AppError("Push the accepted branch before creating a pull request.", 409)
+            if not re.fullmatch(r"[0-9a-fA-F]{40,64}", run["github_commit_sha"]):
+                raise AppError("The pushed Git commit SHA is invalid; refusing to create a pull request.", 409)
+            expected_branch = f"fix/{run['issue_key']}-agent-{run_id[:8]}"
+            if run.get("branch") != expected_branch:
+                raise AppError("The run branch does not match its registered issue and run ID.", 409)
+            repo = self._validate_repo(run.get("source_repo_path") or None)
+            worktree = self._validate_existing_worktree(run, repo)
+            head_result = self._run_command(["git", "rev-parse", "HEAD"], cwd=worktree)
+            if head_result.returncode != 0 or head_result.stdout.strip() != run["github_commit_sha"]:
+                raise AppError(
+                    "The accepted branch changed after it was pushed. Push the current accepted revision before creating a pull request.",
+                    409,
+                )
             existing = self._run_gh(
                 ["pr", "list", "--head", run["branch"], "--json", "url", "--limit", "1"],
                 worktree,
@@ -1912,18 +2296,18 @@ class AgentRunner:
 
             self.store.set_github_publication(
                 run_id,
-                published_sha,
+                str(run["github_commit_sha"]),
                 pull_request_url,
                 int(run.get("revision_count", 0)),
             )
             self.store.append_log(
                 run_id,
-                f"\nPublished accepted commit {published_sha[:12]} and linked pull request "
-                f"{pull_request_url}.\n",
+                f"\nCreated or confirmed pull request {pull_request_url} for pushed branch "
+                f"commit {run['github_commit_sha'][:12]}.\n",
             )
             updated = self.store.get_run(run_id)
             if updated is None:
-                raise AppError("Could not load the published run.", 500)
+                raise AppError("Could not load the pull request state.", 500)
             return updated
 
     def trigger_jenkins_build(self, run_id: str) -> dict[str, Any]:
@@ -1934,13 +2318,12 @@ class AgentRunner:
             if (
                 run["status"] != "completed"
                 or run.get("review_status") != "accepted"
-                or not run.get("github_pr_url")
                 or not run.get("github_commit_sha")
                 or int(run.get("github_published_revision", -1))
                 != int(run.get("revision_count", 0))
             ):
                 raise AppError(
-                    "Accept and publish the fix as a GitHub pull request before triggering Jenkins.",
+                    "Accept and push the fix to GitHub before triggering Jenkins.",
                     409,
                 )
             if not re.fullmatch(r"[0-9a-fA-F]{40,64}", run["github_commit_sha"]):
@@ -2986,11 +3369,46 @@ class Orchestrator:
         saved_repo_path = self.store.get_setting("source_repo_path")
         if saved_repo_path is not None:
             config = replace(config, repo_path=Path(saved_repo_path).expanduser().resolve())
+        saved_jenkins_settings = {
+            key: self.store.get_setting(key)
+            for key in (
+                "jenkins_url",
+                "jenkins_job_path",
+                "jenkins_pipeline_job_path",
+                "jenkins_username",
+            )
+        }
+        saved_jenkins_core = {
+            key: saved_jenkins_settings[key]
+            for key in ("jenkins_url", "jenkins_job_path", "jenkins_username")
+        }
+        if any(value is not None for value in saved_jenkins_core.values()):
+            if any(value is None for value in saved_jenkins_core.values()):
+                raise AppError("Saved Jenkins configuration is incomplete.")
+            saved_job_path = saved_jenkins_core["jenkins_job_path"]
+            saved_pipeline_path = saved_jenkins_settings["jenkins_pipeline_job_path"] or ""
+            config = replace(
+                config,
+                jenkins_url=normalize_jenkins_base_url(saved_jenkins_core["jenkins_url"]),
+                jenkins_multibranch_job_path=(
+                    normalize_jenkins_job_path(saved_job_path) if saved_job_path else ""
+                ),
+                jenkins_pipeline_job_path=(
+                    normalize_jenkins_job_path(saved_pipeline_path)
+                    if saved_pipeline_path
+                    else ""
+                ),
+                jenkins_username=normalize_jenkins_username(
+                    saved_jenkins_core["jenkins_username"]
+                ),
+            )
         self.config = config
         self.jira = JiraClient(config)
         self.jenkins = JenkinsClient(config)
         self.runner = AgentRunner(config, self.jira, self.store, self.jenkins)
         self._jira_config_lock = threading.Lock()
+        self._manual_jenkins_refresh_lock = threading.Lock()
+        self._manual_jenkins_refresh_times: dict[str, float] = {}
 
     def search_issues(self, jql: str | None = None) -> dict[str, Any]:
         with self._jira_config_lock:
@@ -3007,19 +3425,157 @@ class Orchestrator:
             }
 
     def set_jira_base_url(self, value: str) -> str:
+        return self.set_jira_configuration(value, None)["jiraBaseUrl"]
+
+    def set_jira_configuration(
+        self,
+        value: str,
+        api_token_value: Any = None,
+    ) -> dict[str, Any]:
         base_url = normalize_jira_base_url(value)
+        api_token = normalize_api_token(api_token_value, "Jira")
         with self._jira_config_lock, self.runner._lock:
             if self.store.has_active_runs():
                 raise AppError("Cannot change the Jira site while an agent run is active.", 409)
             config = replace(self.config, jira_base_url=base_url)
             jira = JiraClient(config)
-            jira.validate_credentials()
+            jira.validate_credentials(api_token=api_token)
+            if api_token is not None:
+                store_keyring_secret(
+                    JIRA_KEYRING_SERVICE,
+                    config.jira_email,
+                    api_token,
+                    "LoopRunner Jira token",
+                )
+                jira._token = api_token
             self.store.set_setting("jira_base_url", base_url)
             self.config = config
             self.jira = jira
             self.runner.config = config
             self.runner.jira = jira
-        return base_url
+        return {"jiraBaseUrl": base_url, "jiraTokenConfigured": True}
+
+    def set_jenkins_configuration(
+        self,
+        url_value: str,
+        job_path_value: str,
+        username_value: str,
+        api_token_value: Any = None,
+        pipeline_job_path_value: str = "",
+    ) -> dict[str, Any]:
+        jenkins_url = normalize_jenkins_base_url(url_value)
+        if not isinstance(job_path_value, str):
+            raise AppError("Jenkins multibranch job path must be text.")
+        job_path = normalize_jenkins_job_path(job_path_value) if job_path_value.strip() else ""
+        if not isinstance(pipeline_job_path_value, str):
+            raise AppError("Jenkins Pipeline job path must be text.")
+        pipeline_job_path = (
+            normalize_jenkins_job_path(pipeline_job_path_value)
+            if pipeline_job_path_value.strip()
+            else ""
+        )
+        username = normalize_jenkins_username(username_value)
+        api_token = normalize_api_token(api_token_value, "Jenkins")
+        with self._jira_config_lock, self.runner._lock:
+            if self.store.has_active_jenkins_builds():
+                raise AppError(
+                    "Wait for active Jenkins builds to finish before changing Jenkins configuration.",
+                    409,
+                )
+            config = replace(
+                self.config,
+                jenkins_url=jenkins_url,
+                jenkins_multibranch_job_path=job_path,
+                jenkins_pipeline_job_path=pipeline_job_path,
+                jenkins_username=username,
+            )
+            jenkins = JenkinsClient(config)
+            jenkins.validate_credentials(api_token=api_token)
+            if api_token is not None:
+                store_keyring_secret(
+                    JENKINS_KEYRING_SERVICE,
+                    username,
+                    api_token,
+                    "LoopRunner Jenkins token",
+                )
+                jenkins._token = api_token
+            self.store.set_settings(
+                {
+                    "jenkins_url": jenkins_url,
+                    "jenkins_job_path": job_path,
+                    "jenkins_pipeline_job_path": pipeline_job_path,
+                    "jenkins_username": username,
+                }
+            )
+            self.config = config
+            self.jenkins = jenkins
+            self.runner.config = config
+            self.runner.jenkins = jenkins
+        return {
+            "jenkinsUrl": jenkins_url,
+            "jenkinsJobPath": job_path,
+            "jenkinsPipelineJobPath": pipeline_job_path,
+            "jenkinsUsername": username,
+            "jenkinsConfigured": self.jenkins.configured,
+            "jenkinsPipelineBuildsConfigured": self.jenkins.pipeline_builds_configured,
+            "jenkinsBranchBuildsConfigured": self.jenkins.branch_builds_configured,
+            "jenkinsTokenConfigured": True,
+        }
+
+    def list_manual_jenkins_builds(self) -> list[dict[str, Any]]:
+        with self._manual_jenkins_refresh_lock:
+            builds = self.store.list_manual_jenkins_builds()
+            now = time.monotonic()
+            for build in builds:
+                if build["status"] not in {"queued", "running"}:
+                    continue
+                if now - self._manual_jenkins_refresh_times.get(build["id"], 0.0) < 10:
+                    continue
+                refreshed = self.jenkins.refresh_build(
+                    build["queue_url"],
+                    None,
+                    build.get("build_url", ""),
+                )
+                self._manual_jenkins_refresh_times[build["id"]] = now
+                self.store.update_manual_jenkins_build(
+                    build["id"],
+                    build_url=refreshed.get("build_url", build.get("build_url", "")),
+                    build_number=refreshed.get("build_number", build.get("build_number")),
+                    status=refreshed["status"],
+                    result=refreshed["result"],
+                    actual_commit_sha=refreshed.get(
+                        "actual_commit_sha",
+                        build.get("actual_commit_sha", ""),
+                    ),
+                )
+            return self.store.list_manual_jenkins_builds()
+
+    def list_jenkins_branches(self) -> list[str]:
+        return self.jenkins.list_multibranch_branches()
+
+    def trigger_manual_jenkins_build(
+        self,
+        target: str,
+        branch: str = "",
+    ) -> dict[str, Any]:
+        if target not in {"pipeline", "branch"}:
+            raise AppError("Select either the base Pipeline or a multibranch build.")
+        if target == "pipeline" and branch:
+            raise AppError("A base Pipeline build does not accept a branch selection.")
+        if target == "branch" and not isinstance(branch, str):
+            raise AppError("Select a valid Jenkins branch.")
+
+        with self.runner._lock:
+            if self.store.has_active_manual_jenkins_build(target, branch):
+                raise AppError("A Jenkins build for this selection is already queued or running.", 409)
+            if target == "pipeline":
+                queue_url = self.jenkins.trigger_pipeline_build()
+            else:
+                available_branches = self.jenkins.list_multibranch_branches()
+                if branch not in available_branches:
+                    raise AppError("Select a branch currently available in Jenkins.", 409)
+                queue_url = self.jenkins.trigger_branch_build(branch)
+            return self.store.create_manual_jenkins_build(target, branch, queue_url)
 
     def set_source_repo_path(self, value: str) -> Path:
         repo_path = normalize_source_repo_path(value)
@@ -3136,9 +3692,20 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                             else ""
                         ),
                         "jenkinsConfigured": orchestrator.jenkins.configured,
+                        "jenkinsConnectionConfigured": orchestrator.jenkins.connection_configured,
+                        "jenkinsPipelineBuildsConfigured": orchestrator.jenkins.pipeline_builds_configured,
+                        "jenkinsBranchBuildsConfigured": orchestrator.jenkins.branch_builds_configured,
+                        "jenkinsUrl": orchestrator.config.jenkins_url,
+                        "jenkinsJobPath": orchestrator.config.jenkins_multibranch_job_path,
+                        "jenkinsPipelineJobPath": orchestrator.config.jenkins_pipeline_job_path,
+                        "jenkinsUsername": orchestrator.config.jenkins_username,
                         "supportedAgents": list(AGENTS.keys()),
                     }
                 )
+            elif path == "/api/jenkins/builds":
+                self._send_json({"builds": orchestrator.list_manual_jenkins_builds()})
+            elif path == "/api/jenkins/branches":
+                self._send_json({"branches": orchestrator.list_jenkins_branches()})
             elif path == "/api/agents":
                 self._send_json({"agents": [{"id": key, "name": value} for key, value in AGENTS.items()]})
             elif path == "/api/issues":
@@ -3173,8 +3740,40 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                     if not isinstance(base_url, str):
                         raise AppError("Jira base URL must be text.")
                     self._send_json(
-                        {"jiraBaseUrl": orchestrator.set_jira_base_url(base_url)}
+                        orchestrator.set_jira_configuration(base_url, data.get("apiToken"))
                     )
+                    return
+                if parsed.path == "/api/config/jenkins":
+                    data = self._read_json()
+                    jenkins_url = data.get("url")
+                    job_path = data.get("jobPath")
+                    pipeline_job_path = data.get("pipelineJobPath", "")
+                    username = data.get("username")
+                    if not isinstance(jenkins_url, str):
+                        raise AppError("Jenkins URL must be text.")
+                    if not isinstance(job_path, str):
+                        raise AppError("Jenkins multibranch job path must be text.")
+                    if not isinstance(pipeline_job_path, str):
+                        raise AppError("Jenkins Pipeline job path must be text.")
+                    if not isinstance(username, str):
+                        raise AppError("Jenkins username must be text.")
+                    configuration = (
+                        orchestrator.set_jenkins_configuration(
+                            jenkins_url,
+                            job_path,
+                            username,
+                            data.get("apiToken"),
+                            pipeline_job_path,
+                        )
+                        if pipeline_job_path.strip()
+                        else orchestrator.set_jenkins_configuration(
+                            jenkins_url,
+                            job_path,
+                            username,
+                            data.get("apiToken"),
+                        )
+                    )
+                    self._send_json(configuration)
                     return
                 if parsed.path == "/api/config/repository":
                     data = self._read_json()
@@ -3196,6 +3795,17 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                     run = orchestrator.create_assignment(self._read_json())
                     self._send_json({"run": run}, 201)
                     return
+                if parsed.path == "/api/jenkins/builds":
+                    data = self._read_json()
+                    target = data.get("target")
+                    branch = data.get("branch", "")
+                    if not isinstance(target, str):
+                        raise AppError("Select a Jenkins build target.")
+                    if not isinstance(branch, str):
+                        raise AppError("Jenkins branch must be text.")
+                    build = orchestrator.trigger_manual_jenkins_build(target, branch)
+                    self._send_json({"build": build}, 202)
+                    return
                 prefix = "/api/runs/"
                 suffix = "/publish"
                 if parsed.path.startswith(prefix) and parsed.path.endswith(suffix):
@@ -3205,7 +3815,19 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                     if self.headers.get("Content-Length", "0") not in ("0", ""):
                         raise AppError("Publish endpoint does not accept a request body.", 400)
                     self._send_json(
-                        {"run": orchestrator.runner.publish_accepted_fix(run_id)},
+                        {"run": orchestrator.runner.push_accepted_branch(run_id)},
+                        200,
+                    )
+                    return
+                suffix = "/pull-request"
+                if parsed.path.startswith(prefix) and parsed.path.endswith(suffix):
+                    run_id = parsed.path[len(prefix) : -len(suffix)]
+                    if not RUN_ID_RE.fullmatch(run_id):
+                        raise AppError("Invalid run ID.", 400)
+                    if self.headers.get("Content-Length", "0") not in ("0", ""):
+                        raise AppError("Pull request endpoint does not accept a request body.", 400)
+                    self._send_json(
+                        {"run": orchestrator.runner.create_github_pull_request(run_id)},
                         200,
                     )
                     return

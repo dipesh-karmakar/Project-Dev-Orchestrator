@@ -20,6 +20,7 @@ import unittest
 from dataclasses import replace
 from email.message import Message
 from pathlib import Path
+from urllib.error import HTTPError
 from unittest.mock import MagicMock, Mock, patch
 
 from app import (
@@ -140,6 +141,13 @@ class JiraAuthenticationTests(unittest.TestCase):
             'project = "BS" ORDER BY created DESC',
             request.call_args_list[1].args[1]["jql"],
         )
+
+    def test_validates_a_temporary_token_without_loading_it_from_the_keyring(self):
+        token = "temporary-jira-api-token"
+        with patch.object(self.client, "_request_json", return_value={}) as request:
+            self.client.validate_credentials(api_token=token)
+
+        request.assert_called_once_with("/rest/api/3/myself", api_token=token)
 
     def test_searches_using_custom_jql(self):
         query = 'project = "Bubble Sort" AND status != "Done"'
@@ -348,6 +356,65 @@ class JenkinsClientTests(unittest.TestCase):
         )
         self.assertEqual("POST", request.call_args_list[1].kwargs["method"])
 
+    def test_triggers_the_configured_regular_pipeline_job(self):
+        client = JenkinsClient(
+            replace(
+                self.client.config,
+                jenkins_pipeline_job_path="job/folder/job/base-pipeline",
+            )
+        )
+        with patch.object(
+            client,
+            "_authorized_request",
+            side_effect=[
+                (200, {}, b'{"name":"base-pipeline","_class":"org.jenkinsci.plugins.workflow.job.WorkflowJob"}'),
+                (201, {"Location": "/ci/queue/item/43/"}, b""),
+            ],
+        ) as request:
+            queue_url = client.trigger_pipeline_build()
+
+        self.assertEqual("https://jenkins.example/ci/queue/item/43/", queue_url)
+        self.assertIn(
+            "/ci/job/folder/job/base-pipeline/api/json",
+            request.call_args_list[0].args[0],
+        )
+        self.assertTrue(request.call_args_list[1].args[0].endswith("/build"))
+        self.assertEqual("POST", request.call_args_list[1].kwargs["method"])
+
+    def test_refuses_to_trigger_multibranch_parent_as_base_pipeline(self):
+        client = JenkinsClient(
+            replace(
+                self.client.config,
+                jenkins_pipeline_job_path="job/folder/job/project",
+            )
+        )
+        with patch.object(
+            client,
+            "_authorized_request",
+            return_value=(
+                200,
+                {},
+                b'{"name":"project","_class":"org.jenkinsci.plugins.workflow.multibranch.WorkflowMultiBranchProject"}',
+            ),
+        ) as request:
+            with self.assertRaisesRegex(AppError, "not a regular Jenkins Pipeline"):
+                client.trigger_pipeline_build()
+        request.assert_called_once()
+
+    def test_lists_available_multibranch_jobs(self):
+        with patch.object(
+            self.client,
+            "_get_json",
+            return_value={"jobs": [{"name": "fix/BS-8"}, {"name": "main"}]},
+        ) as get_json:
+            branches = self.client.list_multibranch_branches()
+
+        self.assertEqual(["fix/BS-8", "main"], branches)
+        self.assertIn(
+            "/ci/job/folder/job/bubble-sort/api/json?tree=jobs[name]",
+            get_json.call_args.args[0],
+        )
+
     def test_uses_keyring_token_only_in_jenkins_authorization_header(self):
         response = MagicMock()
         response.status = 200
@@ -450,9 +517,95 @@ class JenkinsClientTests(unittest.TestCase):
         self.assertEqual("COMMIT_UNVERIFIED", result["result"])
         self.assertEqual("", result["actual_commit_sha"])
 
+    def test_reports_regular_pipeline_success_without_run_commit_metadata(self):
+        with patch.object(
+            self.client,
+            "_get_json",
+            return_value={
+                "number": 17,
+                "url": "https://jenkins.example/ci/job/base/17/",
+                "building": False,
+                "result": "SUCCESS",
+                "actions": [],
+            },
+        ):
+            result = self.client.refresh_build(
+                "https://jenkins.example/ci/queue/item/42/",
+                None,
+                "https://jenkins.example/ci/job/base/17/",
+            )
+
+        self.assertEqual("completed", result["status"])
+        self.assertEqual("SUCCESS", result["result"])
+        self.assertEqual("", result["actual_commit_sha"])
+
     def test_rejects_a_jenkins_redirect_outside_the_configured_server(self):
         with self.assertRaisesRegex(AppError, "outside the configured server"):
             self.client._validate_server_url("https://attacker.example/queue/item/1/")
+
+    def test_validates_credentials_with_a_read_only_job_request(self):
+        token = "temporary-jenkins-api-token"
+        with patch.object(
+            self.client,
+            "_authorized_request",
+            return_value=(200, {}, b'{"name":"bubble-sort","url":"https://jenkins.example/ci/job/folder/job/bubble-sort/"}'),
+        ) as request:
+            self.client.validate_credentials(api_token=token)
+
+        request.assert_called_once()
+        self.assertIn(
+            "/ci/job/folder/job/bubble-sort/api/json?tree=name,url",
+            request.call_args.args[0],
+        )
+        self.assertEqual(token, request.call_args.kwargs["api_token"])
+
+    def test_validates_jenkins_identity_when_no_job_path_is_configured(self):
+        token = "temporary-jenkins-api-token"
+        self.client.config = replace(
+            self.client.config,
+            jenkins_multibranch_job_path="",
+        )
+        with patch.object(
+            self.client,
+            "_authorized_request",
+            return_value=(
+                200,
+                {},
+                b'{"name":"tester","authenticated":true}',
+            ),
+        ) as request:
+            self.client.validate_credentials(api_token=token)
+
+        self.assertEqual(
+            "https://jenkins.example/ci/whoAmI/api/json?tree=name,authenticated",
+            request.call_args.args[0],
+        )
+        self.assertEqual(token, request.call_args.kwargs["api_token"])
+
+    def test_explains_unauthorized_and_forbidden_responses_separately(self):
+        cases = (
+            (401, "username and API token"),
+            (403, "permission to read"),
+        )
+        for status, message in cases:
+            with self.subTest(status=status):
+                with (
+                    patch.object(self.client, "_get_token", return_value="not-a-real-token"),
+                    patch(
+                        "app.urlopen",
+                        side_effect=HTTPError(
+                            "https://jenkins.example/ci/api/json",
+                            status,
+                            "denied",
+                            {},
+                            io.BytesIO(),
+                        ),
+                    ),
+                    self.assertRaisesRegex(AppError, message),
+                ):
+                    self.client._authorized_request(
+                        "https://jenkins.example/ci/api/json"
+                    )
 
 
 class JiraUrlConfigTests(unittest.TestCase):
@@ -515,6 +668,51 @@ class JiraUrlConfigTests(unittest.TestCase):
                 orchestrator.set_jira_base_url("https://new-site.atlassian.net")
         self.assertIsNone(orchestrator.store.get_setting("jira_base_url"))
         self.assertEqual("https://old-site.atlassian.net", orchestrator.config.jira_base_url)
+
+    def test_verifies_and_stores_a_replacement_token_only_in_the_keyring(self):
+        token = "temporary-jira-api-token"
+        orchestrator = Orchestrator(self.config)
+        with (
+            patch.object(JiraClient, "_request_json", return_value={}) as request,
+            patch("app.store_keyring_secret") as store_secret,
+        ):
+            result = orchestrator.set_jira_configuration(
+                "https://new-site.atlassian.net",
+                token,
+            )
+
+        request.assert_called_once_with("/rest/api/3/myself", api_token=token)
+        store_secret.assert_called_once_with(
+            "project-dev-orchestrator",
+            "user@example.com",
+            token,
+            "LoopRunner Jira token",
+        )
+        self.assertEqual("https://new-site.atlassian.net", result["jiraBaseUrl"])
+        self.assertNotIn(token, json.dumps(result))
+        with sqlite3.connect(orchestrator.store.database_path) as connection:
+            values = connection.execute("SELECT value FROM settings").fetchall()
+        self.assertNotIn(token, [value[0] for value in values])
+
+    def test_does_not_store_a_token_when_jira_verification_fails(self):
+        token = "temporary-jira-api-token"
+        orchestrator = Orchestrator(self.config)
+        with (
+            patch.object(
+                JiraClient,
+                "_request_json",
+                side_effect=AppError("Jira rejected credentials.", 502),
+            ),
+            patch("app.store_keyring_secret") as store_secret,
+        ):
+            with self.assertRaises(AppError):
+                orchestrator.set_jira_configuration(
+                    "https://new-site.atlassian.net",
+                    token,
+                )
+
+        store_secret.assert_not_called()
+        self.assertIsNone(orchestrator.store.get_setting("jira_base_url"))
 
     def test_saves_and_reloads_a_verified_source_repository(self):
         repository = Path(self.temp_dir.name) / "checkout"
@@ -594,6 +792,178 @@ class JiraUrlConfigTests(unittest.TestCase):
             )
 
 
+class JenkinsConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.config = Config(
+            jira_base_url="",
+            jira_project_key="",
+            jira_email="",
+            repo_path=Path(self.temp_dir.name) / "repository",
+            base_ref="HEAD",
+            state_dir=Path(self.temp_dir.name) / "state",
+            worktree_dir=Path(self.temp_dir.name) / "worktrees",
+            host="127.0.0.1",
+            port=8765,
+        )
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_verifies_and_persists_jenkins_settings_without_persisting_the_token(self):
+        token = "temporary-jenkins-api-token"
+        orchestrator = Orchestrator(self.config)
+        with (
+            patch.object(JenkinsClient, "validate_credentials") as validate,
+            patch("app.store_keyring_secret") as store_secret,
+        ):
+            result = orchestrator.set_jenkins_configuration(
+                "https://jenkins.example/ci/",
+                "job/team/job/project",
+                "jenkins-user",
+                token,
+                "job/team/job/base-pipeline",
+            )
+
+        validate.assert_called_once_with(api_token=token)
+        store_secret.assert_called_once_with(
+            "project-dev-orchestrator-jenkins",
+            "jenkins-user",
+            token,
+            "LoopRunner Jenkins token",
+        )
+        self.assertEqual("https://jenkins.example/ci", result["jenkinsUrl"])
+        self.assertEqual("job/team/job/project", result["jenkinsJobPath"])
+        self.assertEqual("job/team/job/base-pipeline", result["jenkinsPipelineJobPath"])
+        self.assertEqual("jenkins-user", result["jenkinsUsername"])
+        self.assertNotIn(token, json.dumps(result))
+        with sqlite3.connect(orchestrator.store.database_path) as connection:
+            values = connection.execute("SELECT value FROM settings").fetchall()
+        self.assertNotIn(token, [value[0] for value in values])
+
+        restarted = Orchestrator(self.config)
+        self.assertEqual("https://jenkins.example/ci", restarted.config.jenkins_url)
+        self.assertEqual("job/team/job/project", restarted.config.jenkins_multibranch_job_path)
+        self.assertEqual("job/team/job/base-pipeline", restarted.config.jenkins_pipeline_job_path)
+        self.assertEqual("jenkins-user", restarted.config.jenkins_username)
+
+    def test_does_not_save_jenkins_settings_when_credential_verification_fails(self):
+        orchestrator = Orchestrator(self.config)
+        with (
+            patch.object(
+                JenkinsClient,
+                "validate_credentials",
+                side_effect=AppError("Jenkins rejected credentials.", 502),
+            ),
+            patch("app.store_keyring_secret") as store_secret,
+        ):
+            with self.assertRaises(AppError):
+                orchestrator.set_jenkins_configuration(
+                    "https://jenkins.example",
+                    "job/team/job/project",
+                    "jenkins-user",
+                    "temporary-jenkins-api-token",
+                )
+
+        store_secret.assert_not_called()
+        self.assertIsNone(orchestrator.store.get_setting("jenkins_url"))
+        self.assertEqual("", orchestrator.config.jenkins_url)
+
+    def test_saves_jenkins_connection_before_a_multibranch_job_exists(self):
+        token = "temporary-jenkins-api-token"
+        orchestrator = Orchestrator(self.config)
+        with (
+            patch.object(JenkinsClient, "validate_credentials") as validate,
+            patch("app.store_keyring_secret") as store_secret,
+        ):
+            result = orchestrator.set_jenkins_configuration(
+                "https://jenkins.example",
+                "",
+                "jenkins-user",
+                token,
+            )
+
+        validate.assert_called_once_with(api_token=token)
+        store_secret.assert_called_once()
+        self.assertEqual("", result["jenkinsJobPath"])
+        self.assertFalse(result["jenkinsConfigured"])
+        restarted = Orchestrator(self.config)
+        self.assertEqual("https://jenkins.example", restarted.config.jenkins_url)
+        self.assertEqual("", restarted.config.jenkins_multibranch_job_path)
+        self.assertTrue(restarted.jenkins.connection_configured)
+        self.assertFalse(restarted.jenkins.configured)
+
+    def test_blocks_jenkins_settings_changes_while_a_build_is_active(self):
+        orchestrator = Orchestrator(self.config)
+        with (
+            patch.object(orchestrator.store, "has_active_jenkins_builds", return_value=True),
+            patch.object(JenkinsClient, "validate_credentials") as validate,
+        ):
+            with self.assertRaisesRegex(AppError, "active Jenkins builds"):
+                orchestrator.set_jenkins_configuration(
+                    "https://jenkins.example",
+                    "job/team/job/project",
+                    "jenkins-user",
+                    "temporary-jenkins-api-token",
+                )
+
+        validate.assert_not_called()
+
+    def test_triggers_base_and_selected_branch_builds_and_tracks_status(self):
+        config = replace(
+            self.config,
+            jenkins_url="https://jenkins.example",
+            jenkins_multibranch_job_path="job/team/job/project",
+            jenkins_pipeline_job_path="job/team/job/base-pipeline",
+            jenkins_username="jenkins-user",
+        )
+        orchestrator = Orchestrator(config)
+        with (
+            patch.object(
+                orchestrator.jenkins,
+                "trigger_pipeline_build",
+                return_value="https://jenkins.example/queue/item/1/",
+            ),
+            patch.object(
+                orchestrator.jenkins,
+                "list_multibranch_branches",
+                return_value=["main", "release"],
+            ),
+            patch.object(
+                orchestrator.jenkins,
+                "trigger_branch_build",
+                return_value="https://jenkins.example/queue/item/2/",
+            ) as trigger_branch,
+        ):
+            base_build = orchestrator.trigger_manual_jenkins_build("pipeline")
+            branch_build = orchestrator.trigger_manual_jenkins_build("branch", "release")
+            with self.assertRaisesRegex(AppError, "already queued or running"):
+                orchestrator.trigger_manual_jenkins_build("branch", "release")
+
+        self.assertEqual("pipeline", base_build["target"])
+        self.assertEqual("branch", branch_build["target"])
+        self.assertEqual("release", branch_build["branch"])
+        trigger_branch.assert_called_once_with("release")
+        self.assertTrue(orchestrator.store.has_active_jenkins_builds())
+
+        with patch.object(
+            orchestrator.jenkins,
+            "refresh_build",
+            return_value={
+                "status": "completed",
+                "result": "SUCCESS",
+                "build_url": "https://jenkins.example/job/build/1/",
+                "build_number": 1,
+                "actual_commit_sha": "",
+            },
+        ) as refresh:
+            builds = orchestrator.list_manual_jenkins_builds()
+
+        self.assertEqual(2, refresh.call_count)
+        self.assertTrue(all(build["status"] == "completed" for build in builds))
+        self.assertFalse(orchestrator.store.has_active_jenkins_builds())
+
+
 class HttpResponseTests(unittest.TestCase):
     def test_ignores_client_disconnect_while_sending_json(self):
         handler_type = make_handler(None, Path("/tmp/web"), 8765)
@@ -661,6 +1031,78 @@ class HttpResponseTests(unittest.TestCase):
         handler.send_response.assert_called_once_with(200)
         self.assertIn(b"/tmp/local-checkout", handler.wfile.getvalue())
 
+    def test_jira_config_endpoint_does_not_echo_the_api_token(self):
+        token = "temporary-jira-api-token"
+        orchestrator = Mock()
+        orchestrator.set_jira_configuration.return_value = {
+            "jiraBaseUrl": "https://example.atlassian.net",
+            "jiraTokenConfigured": True,
+        }
+        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler = object.__new__(handler_type)
+        handler.path = "/api/config/jira"
+        handler.headers = Message()
+        handler.headers["Content-Type"] = "application/json"
+        body = json.dumps(
+            {"baseUrl": "https://example.atlassian.net", "apiToken": token}
+        ).encode("utf-8")
+        handler.headers["Content-Length"] = str(len(body))
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler._check_local_request = Mock()
+
+        handler.do_POST()
+
+        orchestrator.set_jira_configuration.assert_called_once_with(
+            "https://example.atlassian.net",
+            token,
+        )
+        self.assertNotIn(token.encode("utf-8"), handler.wfile.getvalue())
+
+    def test_jenkins_config_endpoint_does_not_echo_the_api_token(self):
+        token = "temporary-jenkins-api-token"
+        orchestrator = Mock()
+        orchestrator.set_jenkins_configuration.return_value = {
+            "jenkinsUrl": "https://jenkins.example",
+            "jenkinsJobPath": "",
+            "jenkinsUsername": "jenkins-user",
+            "jenkinsConfigured": False,
+            "jenkinsTokenConfigured": True,
+        }
+        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler = object.__new__(handler_type)
+        handler.path = "/api/config/jenkins"
+        handler.headers = Message()
+        handler.headers["Content-Type"] = "application/json"
+        body = json.dumps(
+            {
+                "url": "https://jenkins.example",
+                "jobPath": "",
+                "username": "jenkins-user",
+                "apiToken": token,
+            }
+        ).encode("utf-8")
+        handler.headers["Content-Length"] = str(len(body))
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler._check_local_request = Mock()
+
+        handler.do_POST()
+
+        orchestrator.set_jenkins_configuration.assert_called_once_with(
+            "https://jenkins.example",
+            "",
+            "jenkins-user",
+            token,
+        )
+        self.assertNotIn(token.encode("utf-8"), handler.wfile.getvalue())
+
     def test_review_endpoint_forwards_accept_decision_to_the_runner(self):
         run_id = "b" * 32
         orchestrator = Mock()
@@ -717,12 +1159,12 @@ class HttpResponseTests(unittest.TestCase):
         handler.send_response.assert_called_once_with(200)
         self.assertIn(b'"uploaded_files"', handler.wfile.getvalue())
 
-    def test_publish_endpoint_forwards_run_id_to_the_runner(self):
+    def test_publish_endpoint_pushes_the_accepted_branch(self):
         run_id = "d" * 32
         orchestrator = Mock()
-        orchestrator.runner.publish_accepted_fix.return_value = {
+        orchestrator.runner.push_accepted_branch.return_value = {
             "id": run_id,
-            "github_pr_url": "https://github.com/example/repo/pull/42",
+            "github_commit_sha": "a" * 40,
         }
         handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
@@ -737,7 +1179,31 @@ class HttpResponseTests(unittest.TestCase):
 
         handler.do_POST()
 
-        orchestrator.runner.publish_accepted_fix.assert_called_once_with(run_id)
+        orchestrator.runner.push_accepted_branch.assert_called_once_with(run_id)
+        handler.send_response.assert_called_once_with(200)
+        self.assertIn(b'"github_commit_sha"', handler.wfile.getvalue())
+
+    def test_pull_request_endpoint_forwards_run_id_to_the_runner(self):
+        run_id = "f" * 32
+        orchestrator = Mock()
+        orchestrator.runner.create_github_pull_request.return_value = {
+            "id": run_id,
+            "github_pr_url": "https://github.com/example/repo/pull/42",
+        }
+        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler = object.__new__(handler_type)
+        handler.path = f"/api/runs/{run_id}/pull-request"
+        handler.headers = Message()
+        handler.rfile = io.BytesIO()
+        handler.wfile = io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler._check_local_request = Mock()
+
+        handler.do_POST()
+
+        orchestrator.runner.create_github_pull_request.assert_called_once_with(run_id)
         handler.send_response.assert_called_once_with(200)
         self.assertIn(b"github.com/example/repo/pull/42", handler.wfile.getvalue())
 
@@ -765,6 +1231,34 @@ class HttpResponseTests(unittest.TestCase):
         handler.send_response.assert_called_once_with(202)
         self.assertIn(b'"jenkins_status": "queued"', handler.wfile.getvalue())
 
+    def test_manual_jenkins_endpoint_forwards_build_target_and_branch(self):
+        orchestrator = Mock()
+        orchestrator.trigger_manual_jenkins_build.return_value = {
+            "id": "manual-build-id",
+            "target": "branch",
+            "branch": "release",
+            "status": "queued",
+        }
+        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler = object.__new__(handler_type)
+        handler.path = "/api/jenkins/builds"
+        body = json.dumps({"target": "branch", "branch": "release"}).encode("utf-8")
+        handler.headers = Message()
+        handler.headers["Content-Type"] = "application/json"
+        handler.headers["Content-Length"] = str(len(body))
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler._check_local_request = Mock()
+
+        handler.do_POST()
+
+        orchestrator.trigger_manual_jenkins_build.assert_called_once_with("branch", "release")
+        handler.send_response.assert_called_once_with(202)
+        self.assertIn(b'"status": "queued"', handler.wfile.getvalue())
+
 
 class RunStoreTests(unittest.TestCase):
     def setUp(self):
@@ -773,6 +1267,21 @@ class RunStoreTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp_dir.cleanup()
+
+    def test_lists_active_manual_builds_outside_recent_history(self):
+        active = self.store.create_manual_jenkins_build(
+            "pipeline", "", "https://jenkins.example/queue/item/1/"
+        )
+        recent = self.store.create_manual_jenkins_build(
+            "branch", "main", "https://jenkins.example/queue/item/2/"
+        )
+        self.store.update_manual_jenkins_build(
+            recent["id"], status="completed", result="SUCCESS"
+        )
+
+        builds = self.store.list_manual_jenkins_builds(limit=1)
+
+        self.assertEqual({active["id"], recent["id"]}, {build["id"] for build in builds})
 
     def test_assignment_waits_for_explicit_approval(self):
         run = self.store.create_run("BS-1", "Example", "github-copilot")
@@ -966,12 +1475,14 @@ class ConfigTests(unittest.TestCase):
             {
                 "JENKINS_URL": "https://jenkins.example/ci/",
                 "JENKINS_MULTIBRANCH_JOB_PATH": "job/team/job/bubble-sort",
+                "JENKINS_PIPELINE_JOB_PATH": "job/team/job/base-pipeline",
                 "JENKINS_USERNAME": "jenkins-user",
             },
         ):
             config = Config.from_env()
         self.assertEqual("https://jenkins.example/ci", config.jenkins_url)
         self.assertEqual("job/team/job/bubble-sort", config.jenkins_multibranch_job_path)
+        self.assertEqual("job/team/job/base-pipeline", config.jenkins_pipeline_job_path)
         self.assertEqual("jenkins-user", config.jenkins_username)
 
     def test_rejects_malformed_jenkins_job_paths(self):
@@ -1405,27 +1916,18 @@ class GitHubPublishTests(unittest.TestCase):
     def tearDown(self):
         self.temp_dir.cleanup()
 
-    def test_publishes_only_an_accepted_passing_change_and_reuses_existing_pr(self):
-        pull_request_url = "https://github.com/example/repo/pull/42"
-        with patch.object(
-            self.runner,
-            "_run_gh",
-            side_effect=[
-                "[]",
-                pull_request_url,
-                json.dumps([{"url": pull_request_url}]),
-            ],
-        ) as gh:
-            published = self.runner.publish_accepted_fix(self.run["id"])
+    def test_pushes_only_an_accepted_passing_branch_without_creating_a_pr(self):
+        with patch.object(self.runner, "_run_gh") as gh:
+            published = self.runner.push_accepted_branch(self.run["id"])
             commit_count = subprocess.run(
                 ["git", "-C", str(self.worktree), "rev-list", "--count", "HEAD"],
                 check=True,
                 capture_output=True,
                 text=True,
             ).stdout.strip()
-            repeated = self.runner.publish_accepted_fix(self.run["id"])
+            repeated = self.runner.push_accepted_branch(self.run["id"])
 
-        self.assertEqual(pull_request_url, published["github_pr_url"])
+        self.assertEqual("", published["github_pr_url"])
         self.assertEqual(self.run["branch"], published["branch"])
         self.assertEqual(0, published["github_published_revision"])
         self.assertEqual(published["github_commit_sha"], repeated["github_commit_sha"])
@@ -1442,7 +1944,7 @@ class GitHubPublishTests(unittest.TestCase):
             text=True,
         ).stdout.strip()
         self.assertEqual(published["github_commit_sha"], remote_sha)
-        self.assertEqual(3, gh.call_count)
+        gh.assert_not_called()
         commit_message = subprocess.run(
             ["git", "-C", str(self.worktree), "log", "-1", "--format=%B"],
             check=True,
@@ -1454,10 +1956,33 @@ class GitHubPublishTests(unittest.TestCase):
             commit_message,
         )
 
+    def test_creates_or_reuses_a_pull_request_after_the_branch_is_pushed(self):
+        pull_request_url = "https://github.com/example/repo/pull/42"
+        with self.assertRaisesRegex(AppError, "Push the accepted branch"):
+            self.runner.create_github_pull_request(self.run["id"])
+
+        self.runner.push_accepted_branch(self.run["id"])
+        with patch.object(
+            self.runner,
+            "_run_gh",
+            side_effect=[
+                "[]",
+                pull_request_url,
+                json.dumps([{"url": pull_request_url}]),
+            ],
+        ) as gh:
+            created = self.runner.create_github_pull_request(self.run["id"])
+            reused = self.runner.create_github_pull_request(self.run["id"])
+
+        self.assertEqual(pull_request_url, created["github_pr_url"])
+        self.assertEqual(pull_request_url, reused["github_pr_url"])
+        self.assertEqual(0, created["github_published_revision"])
+        self.assertEqual(3, gh.call_count)
+
     def test_refuses_to_publish_unaccepted_or_failed_runs(self):
         self.store.set_review_status(self.run["id"], "pending")
         with self.assertRaisesRegex(AppError, "accepted"):
-            self.runner.publish_accepted_fix(self.run["id"])
+            self.runner.push_accepted_branch(self.run["id"])
 
         self.store.set_review_status(self.run["id"], "accepted")
         failed = self.store.create_run("BS-13", "Failed verification", "github-copilot")
@@ -1465,19 +1990,19 @@ class GitHubPublishTests(unittest.TestCase):
         self.store.transition(failed["id"], "failed", exit_code=1)
         self.store.set_review_status(failed["id"], "accepted")
         with self.assertRaisesRegex(AppError, "passing focused verification"):
-            self.runner.publish_accepted_fix(failed["id"])
+            self.runner.push_accepted_branch(failed["id"])
 
-    def test_jenkins_can_run_only_the_published_commit(self):
+    def test_jenkins_can_run_a_pushed_commit_without_a_pull_request(self):
         jenkins = Mock()
         jenkins.trigger_branch_build.return_value = "https://jenkins.example/queue/item/42/"
         self.runner.jenkins = jenkins
-        with self.assertRaisesRegex(AppError, "publish the fix"):
+        with self.assertRaisesRegex(AppError, "push the fix"):
             self.runner.trigger_jenkins_build(self.run["id"])
 
         self.store.set_github_publication(
             self.run["id"],
             "a" * 40,
-            "https://github.com/example/repo/pull/42",
+            "",
             0,
         )
         queued = self.runner.trigger_jenkins_build(self.run["id"])
@@ -1503,7 +2028,7 @@ class GitHubPublishTests(unittest.TestCase):
         self.store.set_github_publication(
             self.run["id"],
             "a" * 40,
-            "https://github.com/example/repo/pull/42",
+            "",
             0,
         )
         self.runner.trigger_jenkins_build(self.run["id"])

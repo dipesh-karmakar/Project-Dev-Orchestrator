@@ -22,15 +22,28 @@ const state = {
   activeView: "project",
   jql: null,
   attachmentChoices: new Map(),
-  jenkinsConfigured: false,
+  runDetailModes: new Map(),
+  jenkinsPipelineBuildsConfigured: false,
+  jenkinsBranchBuildsConfigured: false,
+  jenkinsBranches: [],
+  jenkinsBuilds: [],
   repoConfigured: false,
 };
 const issueRows = document.querySelector("#issue-rows");
 const notice = document.querySelector("#notice");
 const jiraUrlForm = document.querySelector("#jira-url-form");
 const jiraUrlInput = document.querySelector("#jira-base-url");
+const jiraTokenInput = document.querySelector("#jira-api-token");
 const jiraUrlSubmit = document.querySelector("#jira-url-submit");
 const jiraUrlStatus = document.querySelector("#jira-url-status");
+const jenkinsForm = document.querySelector("#jenkins-form");
+const jenkinsUrlInput = document.querySelector("#jenkins-url");
+const jenkinsPipelineJobPathInput = document.querySelector("#jenkins-pipeline-job-path");
+const jenkinsJobPathInput = document.querySelector("#jenkins-job-path");
+const jenkinsUsernameInput = document.querySelector("#jenkins-username");
+const jenkinsTokenInput = document.querySelector("#jenkins-api-token");
+const jenkinsSubmit = document.querySelector("#jenkins-submit");
+const jenkinsStatus = document.querySelector("#jenkins-status");
 const jqlForm = document.querySelector("#jql-form");
 const jqlInput = document.querySelector("#jql-query");
 const jqlSubmit = document.querySelector("#jql-submit");
@@ -41,10 +54,20 @@ const repoSubmit = document.querySelector("#repo-submit");
 const repoStatus = document.querySelector("#repo-status");
 const runTabs = document.querySelector("#run-tabs");
 const runDetail = document.querySelector("#run-detail");
+const jenkinsBuildTarget = document.querySelector("#jenkins-build-target");
+const jenkinsBuildTrigger = document.querySelector("#jenkins-build-trigger");
+const jenkinsBuildStatus = document.querySelector("#jenkins-build-status");
 let runDetailRequest = 0;
 let pendingRunDetail = null;
+let jenkinsStatusRefreshPending = false;
+let manualBuildsRefreshPending = false;
+let manualBuildTriggerPending = false;
+let jenkinsBranchesLoaded = false;
+let jenkinsPageError = "";
+let jenkinsTriggerError = "";
 let issueQueryVersion = 0;
 let jiraUrlSaved = false;
+let jenkinsSettingsLoaded = false;
 let repoSettingsLoaded = false;
 
 function text(value) {
@@ -88,6 +111,10 @@ function showView(name) {
   document.querySelector("#project-view").hidden = name !== "project";
   document.querySelector("#issues-view").hidden = name !== "issues";
   document.querySelector("#runs-view").hidden = name !== "runs";
+  document.querySelector("#jenkins-view").hidden = name !== "jenkins";
+  if (name === "jenkins") {
+    void loadJenkinsPage();
+  }
 }
 
 function renderIssues() {
@@ -234,11 +261,11 @@ function renderRuns() {
   if (!selected) return;
   if (runDetail.dataset.runId !== selected.id) {
     renderRunDetail(selected);
-    loadRunDetail(selected.id, selected.updated_at);
-  } else if (
+    if (state.activeView === "runs") loadRunDetail(selected.id, selected.updated_at);
+  } else if (state.activeView === "runs" && (
     runDetail.dataset.updatedAt !== selected.updated_at
     || ["queued", "running"].includes(selected.jenkins_status)
-  ) {
+  )) {
     loadRunDetail(selected.id, selected.updated_at);
   }
 }
@@ -272,6 +299,13 @@ function renderRunDetail(run) {
     || previousOutput.scrollHeight - previousOutput.scrollTop - previousOutput.clientHeight <= 12;
   runDetail.replaceChildren();
   if (!run) return;
+  if (
+    run.review_status === "accepted"
+    && state.runDetailModes.get(run.id) !== "details"
+  ) {
+    renderPublishStep(run);
+    return;
+  }
   const header = element("div", "run-head");
   header.append(element("h3", "", `${text(run.issue_key)} — ${text(run.issue_summary)}`));
   header.append(element("span", `run-state ${text(run.status)}`, text(run.status).replaceAll("_", " ")));
@@ -353,124 +387,12 @@ function renderRunDetail(run) {
 
     if (run.review_status === "accepted") {
       decisionStatus.textContent = "Fix accepted. Agent and test results remain unchanged.";
-      const currentRevisionPublished =
-        Number(run.github_published_revision) === Number(run.revision_count)
-        && Boolean(run.github_pr_url);
-      if (run.github_pr_url) {
-        const pullRequest = element("a", "secondary", "Open GitHub pull request");
-        pullRequest.href = run.github_pr_url;
-        pullRequest.target = "_blank";
-        pullRequest.rel = "noopener noreferrer";
-        reviewActions.append(pullRequest);
-      }
-      const publish = element(
-        "button",
-        "secondary",
-        currentRevisionPublished
-          ? "GitHub PR updated"
-          : run.github_pr_url
-            ? "Publish updated fix to GitHub PR"
-            : "Publish accepted fix to GitHub",
-      );
-      publish.type = "button";
-      publish.disabled = currentRevisionPublished || run.status !== "completed";
-      if (run.status !== "completed") {
-        publish.title = "Focused verification must pass before publishing.";
-      }
-      if (!currentRevisionPublished) {
-        publish.addEventListener("click", async () => {
-          if (!window.confirm(
-            `Publish accepted ${run.issue_key} from branch ${run.branch}? This will commit and push the reviewed files, then create or update a GitHub pull request.`,
-          )) return;
-          publish.disabled = true;
-          publish.textContent = "Publishing…";
-          try {
-            const result = await api(`/api/runs/${encodeURIComponent(run.id)}/publish`, {
-              method: "POST",
-            });
-            await refresh();
-            setNotice(
-              `Published ${run.issue_key} at ${result.run.github_commit_sha.slice(0, 12)} and created or updated its GitHub pull request.`,
-            );
-          } catch (error) {
-            setNotice(error.message);
-            publish.disabled = false;
-            publish.textContent = run.github_pr_url
-              ? "Publish updated fix to GitHub PR"
-              : "Publish accepted fix to GitHub";
-          }
-        });
-      }
-      reviewActions.append(publish);
-      if (run.jenkins_status && run.jenkins_status !== "not_started") {
-        const resultText = run.jenkins_result ? ` (${text(run.jenkins_result)})` : "";
-        const actualCommit = run.jenkins_actual_commit_sha
-          ? ` · built ${text(run.jenkins_actual_commit_sha).slice(0, 12)}`
-          : "";
-        reviewActions.append(
-          element(
-            "p",
-            "subtle",
-            `Jenkins: ${text(run.jenkins_status)}${resultText} · expected ${text(run.jenkins_commit_sha).slice(0, 12)}${actualCommit}`,
-          ),
-        );
-        if (run.jenkins_build_url) {
-          const buildLink = element("a", "secondary", "Open Jenkins build");
-          buildLink.href = run.jenkins_build_url;
-          buildLink.target = "_blank";
-          buildLink.rel = "noopener noreferrer";
-          reviewActions.append(buildLink);
-        }
-      }
-      const jenkins = element(
-        "button",
-        "secondary",
-        ["queued", "running"].includes(run.jenkins_status)
-          ? "Jenkins build in progress"
-          : run.jenkins_status === "completed" || run.jenkins_status === "failed"
-            ? "Run Jenkins again"
-            : "Trigger Jenkins build",
-      );
-      jenkins.type = "button";
-      jenkins.disabled =
-        !currentRevisionPublished
-        || !state.jenkinsConfigured
-        || ["queued", "running"].includes(run.jenkins_status);
-      jenkins.title = state.jenkinsConfigured
-        ? "Run the configured Jenkins multibranch job for this published branch."
-        : "Configure JENKINS_URL, JENKINS_MULTIBRANCH_JOB_PATH, and JENKINS_USERNAME to enable Jenkins.";
-      if (!jenkins.disabled) {
-        jenkins.addEventListener("click", async () => {
-          if (!window.confirm(
-            `Trigger the configured Jenkins job for ${run.issue_key} at commit ${text(run.github_commit_sha).slice(0, 12)}?`,
-          )) return;
-          jenkins.disabled = true;
-          jenkins.textContent = "Queueing Jenkins build…";
-          try {
-            const result = await api(`/api/runs/${encodeURIComponent(run.id)}/jenkins`, {
-              method: "POST",
-            });
-            await refresh();
-            setNotice(
-              `Jenkins build queued for commit ${result.run.jenkins_commit_sha.slice(0, 12)}.`,
-            );
-          } catch (error) {
-            setNotice(error.message);
-            jenkins.disabled = false;
-            jenkins.textContent = "Trigger Jenkins build";
-          }
-        });
-      }
-      reviewActions.append(jenkins);
-      if (!state.jenkinsConfigured) {
-        reviewActions.append(
-          element(
-            "p",
-            "subtle",
-            "Jenkins is not configured. Set its URL, multibranch job path, username, and keyring API token.",
-          ),
-        );
-      }
+      const continueToPublish = element("button", "primary", "Continue to publishing");
+      continueToPublish.type = "button";
+      continueToPublish.addEventListener("click", () => {
+        state.runDetailModes.set(run.id, "publish");
+        renderRunDetail(run);
+      });
       const alreadyUploaded =
         Number(run.jira_uploaded_revision) === Number(run.revision_count)
         && Number(run.jira_upload_format_version) >= JIRA_ARTIFACT_FORMAT_VERSION;
@@ -503,7 +425,7 @@ function renderRunDetail(run) {
       const reopen = element("button", "secondary", "Reopen review");
       reopen.type = "button";
       reopen.addEventListener("click", () => updateReviewDecision(run, "reopen", reopen));
-      reviewActions.append(decisionStatus, upload, reopen);
+      reviewActions.append(decisionStatus, continueToPublish, upload, reopen);
     } else {
       decisionStatus.textContent =
         "Choose whether to accept this fix or request a revision. Accepting enables artifact upload to Jira.";
@@ -601,6 +523,259 @@ function renderRunDetail(run) {
     : Math.min(previousScrollTop, output.scrollHeight - output.clientHeight);
 }
 
+function branchPushed(run) {
+  return Number(run.github_published_revision) === Number(run.revision_count)
+    && /^[0-9a-f]{40,64}$/i.test(text(run.github_commit_sha));
+}
+
+async function pushAcceptedBranch(run, button) {
+  if (!window.confirm(
+    `Push the accepted ${run.issue_key} branch ${run.branch} to GitHub? This commits and pushes the reviewed files. It does not create a pull request.`,
+  )) return;
+  button.disabled = true;
+  button.textContent = "Pushing branch…";
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(run.id)}/publish`, {
+      method: "POST",
+    });
+    await refresh();
+    setNotice(`Pushed ${run.issue_key} at ${text(result.run.github_commit_sha).slice(0, 12)}. Jenkins can be triggered from Jenkins builds; creating a pull request is optional.`);
+  } catch (error) {
+    setNotice(error.message);
+    button.disabled = false;
+    button.textContent = branchPushed(run)
+      ? "Branch already pushed"
+      : "Push accepted branch to GitHub";
+  }
+}
+
+async function createGithubPullRequest(run, button) {
+  if (!window.confirm(
+    `Create or update a GitHub pull request for ${run.issue_key} from branch ${run.branch}?`,
+  )) return;
+  button.disabled = true;
+  button.textContent = "Creating pull request…";
+  try {
+    const result = await api(`/api/runs/${encodeURIComponent(run.id)}/pull-request`, {
+      method: "POST",
+    });
+    await refresh();
+    setNotice(`GitHub pull request created or updated for ${run.issue_key}.`);
+    const latestRun = state.runs.find((item) => item.id === run.id) || result.run;
+    if (state.selectedRunId === run.id) renderRunDetail(latestRun);
+  } catch (error) {
+    setNotice(error.message);
+    button.disabled = false;
+    button.textContent = "Create GitHub pull request";
+  }
+}
+
+async function loadJenkinsBranches() {
+  const selectedBranch = jenkinsBuildTarget.value;
+  const baseOption = element("option", "", "Base build (latest)");
+  baseOption.value = "";
+  jenkinsBuildTarget.replaceChildren(baseOption);
+  if (!state.jenkinsBranchBuildsConfigured) {
+    state.jenkinsBranches = [];
+    jenkinsBranchesLoaded = true;
+    jenkinsPageError = "";
+    renderManualJenkinsStatus();
+    return;
+  }
+  try {
+    const result = await api("/api/jenkins/branches");
+    state.jenkinsBranches = result.branches;
+    for (const branch of state.jenkinsBranches) {
+      const option = element("option", "", branch);
+      option.value = branch;
+      jenkinsBuildTarget.append(option);
+    }
+    if (state.jenkinsBranches.includes(selectedBranch)) {
+      jenkinsBuildTarget.value = selectedBranch;
+    }
+    jenkinsBranchesLoaded = true;
+    jenkinsPageError = "";
+    renderManualJenkinsStatus();
+  } catch (error) {
+    jenkinsBranchesLoaded = false;
+    jenkinsPageError = error.message;
+    renderManualJenkinsStatus();
+  }
+}
+
+async function refreshManualJenkinsBuilds() {
+  if (manualBuildsRefreshPending) return;
+  manualBuildsRefreshPending = true;
+  try {
+    const result = await api("/api/jenkins/builds");
+    state.jenkinsBuilds = result.builds;
+    if (jenkinsBranchesLoaded) jenkinsPageError = "";
+    renderManualJenkinsStatus();
+  } catch (error) {
+    jenkinsPageError = error.message;
+    renderManualJenkinsStatus();
+  } finally {
+    manualBuildsRefreshPending = false;
+  }
+}
+
+async function loadJenkinsPage() {
+  if (!jenkinsBranchesLoaded) await loadJenkinsBranches();
+  await refreshManualJenkinsBuilds();
+}
+
+function renderManualJenkinsStatus() {
+  const branch = jenkinsBuildTarget.value;
+  const target = branch ? "branch" : "pipeline";
+  const selectedBuild = state.jenkinsBuilds.find(
+    (build) => build.target === target && (target !== "branch" || build.branch === branch),
+  );
+  const configured = target === "pipeline"
+    ? state.jenkinsPipelineBuildsConfigured
+    : state.jenkinsBranchBuildsConfigured && Boolean(branch);
+  const isBuilding = Boolean(
+    selectedBuild && ["queued", "running"].includes(selectedBuild.status),
+  );
+  jenkinsBuildTrigger.disabled = !configured || isBuilding || manualBuildTriggerPending;
+  if (jenkinsTriggerError) {
+    jenkinsBuildStatus.textContent = jenkinsTriggerError;
+    return;
+  }
+  if (manualBuildTriggerPending) {
+    jenkinsBuildStatus.textContent = "Queueing Jenkins build…";
+    return;
+  }
+  if (jenkinsPageError) {
+    jenkinsBuildStatus.textContent = jenkinsPageError;
+    return;
+  }
+  if (!configured) {
+    jenkinsBuildStatus.textContent = target === "pipeline"
+      ? "Configure a regular Pipeline job path to enable base builds."
+      : "Choose an available branch or configure a multibranch job path.";
+    return;
+  }
+  if (!selectedBuild) {
+    jenkinsBuildStatus.textContent = "No build started.";
+    return;
+  }
+  const result = text(selectedBuild.result);
+  if (selectedBuild.status === "queued") {
+    jenkinsBuildStatus.textContent = "Build queued.";
+  } else if (selectedBuild.status === "running") {
+    jenkinsBuildStatus.textContent = "Build running.";
+  } else if (selectedBuild.status === "completed") {
+    jenkinsBuildStatus.textContent = result === "SUCCESS"
+      ? "Build succeeded."
+      : `Build completed: ${result || "unknown result"}.`;
+  } else if (selectedBuild.status === "cancelled") {
+    jenkinsBuildStatus.textContent = "Build cancelled.";
+  } else {
+    jenkinsBuildStatus.textContent = `Build failed: ${result || "unknown result"}.`;
+  }
+}
+
+async function triggerManualJenkinsBuild() {
+  const branch = jenkinsBuildTarget.value;
+  const target = branch ? "branch" : "pipeline";
+  const confirmation = branch
+    ? `Trigger a Jenkins build for branch ${branch}?`
+    : "Trigger the configured base Jenkins Pipeline?";
+  if (!window.confirm(confirmation)) return;
+  jenkinsTriggerError = "";
+  manualBuildTriggerPending = true;
+  renderManualJenkinsStatus();
+  try {
+    const result = await api("/api/jenkins/builds", {
+      method: "POST",
+      body: JSON.stringify({ target, branch }),
+    });
+    state.jenkinsBuilds = [
+      result.build,
+      ...state.jenkinsBuilds.filter((build) => build.id !== result.build.id),
+    ];
+    await refreshManualJenkinsBuilds();
+  } catch (error) {
+    jenkinsTriggerError = error.message;
+  } finally {
+    manualBuildTriggerPending = false;
+    renderManualJenkinsStatus();
+  }
+}
+
+function renderPublishStep(run) {
+  const header = element("div", "run-head");
+  header.append(element("h3", "", `${text(run.issue_key)} — ${text(run.issue_summary)}`));
+  header.append(element("span", `run-state ${text(run.status)}`, text(run.status).replaceAll("_", " ")));
+  const meta = element(
+    "p",
+    "run-meta",
+    `${text(run.agent)}${run.source_repo_path ? ` · repo ${text(run.source_repo_path)}` : ""} · branch ${text(run.branch)}`,
+  );
+  const pushed = branchPushed(run);
+  const panel = element("section", "publish-step");
+  const title = element("h4", "", "Next step: Push accepted branch");
+  title.id = `publish-title-${run.id}`;
+  panel.setAttribute("aria-labelledby", title.id);
+  panel.append(title);
+
+  const status = element("p", "subtle");
+  status.setAttribute("role", "status");
+  status.setAttribute("aria-live", "polite");
+  if (run.status !== "completed") {
+    status.textContent = "This run did not pass focused verification, so its changes cannot be published.";
+  } else if (pushed) {
+    status.textContent = "This accepted branch revision is pushed to GitHub. Jenkins can be triggered independently from Jenkins builds; creating a pull request is optional.";
+  } else {
+    status.textContent =
+      "Review is accepted and focused verification passed. Push the reviewed branch to GitHub; this does not create a pull request.";
+  }
+  panel.append(status);
+
+  if (run.github_pr_url) {
+    const pullRequest = element("a", "secondary", "Open GitHub pull request");
+    pullRequest.href = run.github_pr_url;
+    pullRequest.target = "_blank";
+    pullRequest.rel = "noopener noreferrer";
+    panel.append(pullRequest);
+  }
+
+  const push = element("button", "primary", pushed ? "Accepted branch pushed" : "Push accepted branch to GitHub");
+  push.type = "button";
+  push.disabled = pushed || run.status !== "completed";
+  if (run.status !== "completed") {
+    push.title = "Focused verification must pass before pushing the branch.";
+  }
+  if (!pushed && run.status === "completed") {
+    push.addEventListener("click", () => pushAcceptedBranch(run, push));
+  }
+  panel.append(push);
+
+  if (pushed && !run.github_pr_url) {
+    const createPr = element("button", "secondary", "Create GitHub pull request (optional)");
+    createPr.type = "button";
+    createPr.addEventListener("click", () => createGithubPullRequest(run, createPr));
+    panel.append(createPr);
+  }
+
+  if (pushed) {
+    const buildsLink = element("button", "secondary", "Open Jenkins builds");
+    buildsLink.type = "button";
+    buildsLink.addEventListener("click", () => showView("jenkins"));
+    panel.append(buildsLink);
+  }
+
+  const back = element("button", "secondary", "Back to run details");
+  back.type = "button";
+  back.addEventListener("click", () => {
+    state.runDetailModes.set(run.id, "details");
+    renderRunDetail(run);
+  });
+  runDetail.replaceChildren(header, meta, panel, back);
+  runDetail.dataset.runId = run.id;
+  runDetail.dataset.updatedAt = run.updated_at || "";
+}
+
 async function updateReviewDecision(run, decision, button) {
   button.disabled = true;
   try {
@@ -609,6 +784,11 @@ async function updateReviewDecision(run, decision, button) {
       body: JSON.stringify({ decision }),
     });
     state.selectedRunId = result.run.id;
+    if (decision === "accept") {
+      state.runDetailModes.set(result.run.id, "publish");
+    } else {
+      state.runDetailModes.delete(result.run.id);
+    }
     await refresh();
     setNotice(
       decision === "accept"
@@ -618,6 +798,30 @@ async function updateReviewDecision(run, decision, button) {
   } catch (error) {
     setNotice(error.message);
     button.disabled = false;
+  }
+}
+
+async function refreshActiveJenkinsRuns() {
+  if (jenkinsStatusRefreshPending) return;
+  const activeRuns = state.runs.filter(
+    (run) => ["queued", "running"].includes(run.jenkins_status)
+      && !(state.activeView === "runs" && state.selectedRunId === run.id),
+  );
+  if (activeRuns.length === 0) return;
+
+  jenkinsStatusRefreshPending = true;
+  try {
+    await Promise.all(activeRuns.map(async (run) => {
+      try {
+        const result = await api(`/api/runs/${encodeURIComponent(run.id)}`);
+        const index = state.runs.findIndex((item) => item.id === run.id);
+        if (index >= 0) state.runs[index] = result.run;
+      } catch (error) {
+        setNotice(error.message);
+      }
+    }));
+  } finally {
+    jenkinsStatusRefreshPending = false;
   }
 }
 
@@ -632,10 +836,29 @@ async function refresh() {
     connection.textContent = health.jiraConfigured ? "Jira connected" : "Jira needs configuration";
     connection.classList.toggle("ok", health.jiraConfigured);
     connection.classList.toggle("error", !health.jiraConfigured);
-    state.jenkinsConfigured = Boolean(health.jenkinsConfigured);
+    const branchBuildsWereConfigured = state.jenkinsBranchBuildsConfigured;
+    state.jenkinsPipelineBuildsConfigured = Boolean(health.jenkinsPipelineBuildsConfigured);
+    state.jenkinsBranchBuildsConfigured = Boolean(health.jenkinsBranchBuildsConfigured);
+    if (branchBuildsWereConfigured !== state.jenkinsBranchBuildsConfigured) {
+      jenkinsBranchesLoaded = false;
+    }
     state.repoConfigured = Boolean(health.repoConfigured);
     if (document.activeElement !== jiraUrlInput) {
       jiraUrlInput.value = health.jiraBaseUrl;
+    }
+    if (
+      !jenkinsSettingsLoaded
+      || !jenkinsForm.contains(document.activeElement)
+    ) {
+      jenkinsUrlInput.value = text(health.jenkinsUrl);
+      jenkinsPipelineJobPathInput.value = text(health.jenkinsPipelineJobPath);
+      jenkinsJobPathInput.value = text(health.jenkinsJobPath);
+      jenkinsUsernameInput.value = text(health.jenkinsUsername);
+      jenkinsSettingsLoaded = true;
+      if (health.jenkinsConnectionConfigured && !health.jenkinsConfigured) {
+        jenkinsStatus.textContent =
+          "Connection details are present. Add a regular Pipeline or multibranch job path to enable builds.";
+      }
     }
     if (!repoSettingsLoaded && document.activeElement !== repoPathInput) {
       repoPathInput.value = text(health.sourceRepoPath);
@@ -649,6 +872,7 @@ async function refresh() {
       }
     }
     state.runs = runResult.runs;
+    await refreshActiveJenkinsRuns();
     const latestRuns = new Map();
     for (const run of state.runs) {
       if (!latestRuns.has(run.issue_key)) latestRuns.set(run.issue_key, run);
@@ -659,6 +883,7 @@ async function refresh() {
     }));
     renderIssues();
     renderRuns();
+    if (state.activeView === "jenkins") await loadJenkinsPage();
   } catch (error) {
     const connection = document.querySelector("#connection");
     connection.textContent = "Connection error";
@@ -679,13 +904,18 @@ async function refresh() {
 async function saveJiraBaseUrl(event) {
   event.preventDefault();
   jiraUrlSubmit.disabled = true;
+  jiraUrlStatus.classList.remove("success", "error");
   jiraUrlStatus.textContent = "Verifying and saving Jira site…";
   try {
     const result = await api("/api/config/jira", {
       method: "POST",
-      body: JSON.stringify({ baseUrl: jiraUrlInput.value.trim() }),
+      body: JSON.stringify({
+        baseUrl: jiraUrlInput.value.trim(),
+        apiToken: jiraTokenInput.value,
+      }),
     });
     jiraUrlInput.value = result.jiraBaseUrl;
+    jiraTokenInput.value = "";
     jiraUrlSaved = true;
     jiraUrlSubmit.textContent = "Saved";
     state.jql = null;
@@ -695,15 +925,56 @@ async function saveJiraBaseUrl(event) {
     jqlSubmit.disabled = false;
     renderIssues();
     jqlStatus.textContent = "Jira site updated. Execute a JQL query to load issues.";
-    jiraUrlStatus.textContent = "Jira site connected and saved locally.";
+    jiraUrlStatus.textContent = "Jira site verified. API token stored in the OS keyring.";
+    jiraUrlStatus.classList.add("success");
     const connection = document.querySelector("#connection");
     connection.textContent = "Jira connected";
     connection.classList.add("ok");
     connection.classList.remove("error");
   } catch (error) {
     jiraUrlStatus.textContent = error.message;
+    jiraUrlStatus.classList.add("error");
   } finally {
     jiraUrlSubmit.disabled = jiraUrlSaved;
+  }
+}
+
+async function saveJenkinsConfiguration(event) {
+  event.preventDefault();
+  jenkinsSubmit.disabled = true;
+  jenkinsStatus.classList.remove("success", "error");
+  jenkinsStatus.textContent = "Verifying Jenkins connection and job paths…";
+  try {
+    const result = await api("/api/config/jenkins", {
+      method: "POST",
+      body: JSON.stringify({
+        url: jenkinsUrlInput.value.trim(),
+        pipelineJobPath: jenkinsPipelineJobPathInput.value.trim(),
+        jobPath: jenkinsJobPathInput.value.trim(),
+        username: jenkinsUsernameInput.value.trim(),
+        apiToken: jenkinsTokenInput.value,
+      }),
+    });
+    jenkinsUrlInput.value = result.jenkinsUrl;
+    jenkinsPipelineJobPathInput.value = result.jenkinsPipelineJobPath;
+    jenkinsJobPathInput.value = result.jenkinsJobPath;
+    jenkinsUsernameInput.value = result.jenkinsUsername;
+    jenkinsTokenInput.value = "";
+    jenkinsSettingsLoaded = true;
+    state.jenkinsPipelineBuildsConfigured = Boolean(result.jenkinsPipelineBuildsConfigured);
+    state.jenkinsBranchBuildsConfigured = Boolean(result.jenkinsBranchBuildsConfigured);
+    jenkinsBranchesLoaded = false;
+    jenkinsSubmit.textContent = "Saved";
+    jenkinsStatus.textContent = result.jenkinsConfigured
+      ? "Jenkins job paths verified. Settings saved locally; API token stored in the OS keyring."
+      : "Jenkins account verified and saved. Add a job path later to enable builds.";
+    jenkinsStatus.classList.add("success");
+    if (state.activeView === "jenkins") await loadJenkinsPage();
+  } catch (error) {
+    jenkinsStatus.textContent = error.message;
+    jenkinsStatus.classList.add("error");
+  } finally {
+    jenkinsSubmit.disabled = false;
   }
 }
 
@@ -762,7 +1033,9 @@ async function loadRunsOnly() {
   try {
     const result = await api("/api/runs");
     state.runs = result.runs;
+    await refreshActiveJenkinsRuns();
     renderRuns();
+    if (state.activeView === "jenkins") await loadJenkinsPage();
   } catch (error) {
     setNotice(error.message);
   }
@@ -779,6 +1052,25 @@ repoPathInput.addEventListener("input", () => {
   repoStatus.classList.remove("success", "error");
 });
 jiraUrlForm.addEventListener("submit", saveJiraBaseUrl);
+jiraUrlForm.addEventListener("input", () => {
+  jiraUrlSaved = false;
+  jiraUrlSubmit.disabled = false;
+  jiraUrlSubmit.textContent = "Verify & Save";
+  jiraUrlStatus.textContent = "";
+  jiraUrlStatus.classList.remove("success", "error");
+});
+jenkinsForm.addEventListener("submit", saveJenkinsConfiguration);
+jenkinsForm.addEventListener("input", () => {
+  jenkinsSubmit.textContent = "Verify & Save";
+  jenkinsStatus.textContent = "";
+  jenkinsStatus.classList.remove("success", "error");
+});
+jenkinsBuildTarget.addEventListener("change", () => {
+  jenkinsTriggerError = "";
+  jenkinsPageError = "";
+  renderManualJenkinsStatus();
+});
+jenkinsBuildTrigger.addEventListener("click", triggerManualJenkinsBuild);
 jqlForm.addEventListener("submit", executeJql);
 renderIssues();
 
