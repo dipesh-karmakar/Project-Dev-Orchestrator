@@ -1,5 +1,6 @@
 "use strict";
 
+const JIRA_ARTIFACT_FORMAT_VERSION = 2;
 const state = {
   issues: [],
   runs: [],
@@ -327,18 +328,52 @@ function renderRunDetail(run) {
 
     if (run.review_status === "accepted") {
       decisionStatus.textContent = "Fix accepted. Agent and test results remain unchanged.";
+      const alreadyUploaded =
+        Number(run.jira_uploaded_revision) === Number(run.revision_count)
+        && Number(run.jira_upload_format_version) >= JIRA_ARTIFACT_FORMAT_VERSION;
+      const upload = element(
+        "button",
+        "secondary",
+        alreadyUploaded ? "Uploaded to Jira" : "Upload to Jira",
+      );
+      upload.type = "button";
+      upload.disabled = alreadyUploaded;
+      if (!alreadyUploaded) {
+        upload.addEventListener("click", async () => {
+          upload.disabled = true;
+          upload.textContent = "Uploading…";
+          try {
+            const result = await api(`/api/runs/${encodeURIComponent(run.id)}/upload`, {
+              method: "POST",
+            });
+            await refresh();
+            setNotice(
+              `Uploaded ${result.uploaded_files.length} artifacts and added Jira comment ${result.comment_id} for ${run.issue_key}.`,
+            );
+          } catch (error) {
+            setNotice(error.message);
+            upload.disabled = false;
+            upload.textContent = "Upload to Jira";
+          }
+        });
+      }
       const reopen = element("button", "secondary", "Reopen review");
       reopen.type = "button";
       reopen.addEventListener("click", () => updateReviewDecision(run, "reopen", reopen));
-      reviewActions.append(decisionStatus, reopen);
+      reviewActions.append(decisionStatus, upload, reopen);
     } else {
-      decisionStatus.textContent = "Choose whether to accept this fix or request a revision.";
+      decisionStatus.textContent =
+        "Choose whether to accept this fix or request a revision. Accepting enables artifact upload to Jira.";
       const controls = element("div", "review-controls");
       const accept = element("button", "approve", "Accept fix");
       accept.type = "button";
       accept.addEventListener("click", () => updateReviewDecision(run, "accept", accept));
       const requestChanges = element("button", "secondary", "Request changes");
       requestChanges.type = "button";
+      const upload = element("button", "secondary", "Upload to Jira");
+      upload.type = "button";
+      upload.disabled = true;
+      upload.title = "Accept this fix to enable the Jira upload.";
 
       const form = element("form", "revision-form");
       form.id = `revision-form-${run.id}`;
@@ -407,7 +442,7 @@ function renderRunDetail(run) {
         }
       });
 
-      controls.append(accept, requestChanges);
+      controls.append(accept, requestChanges, upload);
       reviewActions.append(decisionStatus, controls, form);
     }
     review.append(reviewActions);

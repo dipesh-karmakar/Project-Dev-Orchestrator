@@ -39,6 +39,9 @@ MAX_REVISION_CONTEXT_CHARS = 12_000
 MAX_JIRA_ATTACHMENT_COUNT = 100
 MAX_JIRA_ATTACHMENT_BYTES = 50 * 1024 * 1024
 MAX_JIRA_ATTACHMENTS_TOTAL_BYTES = 200 * 1024 * 1024
+MAX_JIRA_UPLOAD_FILE_BYTES = 50 * 1024 * 1024
+MAX_JIRA_UPLOAD_TOTAL_BYTES = 100 * 1024 * 1024
+JIRA_ARTIFACT_FORMAT_VERSION = 2
 GTEST_DECLARATION_RE = re.compile(
     r"^([+-])\s*TEST(?:_F|_P)?\s*\([^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)\s*\)",
     re.MULTILINE,
@@ -212,11 +215,18 @@ class JiraClient:
             self._token = token
             return token
 
-    def _request_json(self, path: str, query: dict[str, str] | None = None) -> dict[str, Any]:
+    def _request_json(
+        self,
+        path: str,
+        query: dict[str, str] | None = None,
+        *,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
         if not self.config.jira_base_url or not self.config.jira_project_key:
             raise AppError("Set JIRA_BASE_URL and JIRA_PROJECT_KEY before connecting Jira.", 503)
         token = self._get_token()
-        url = f"{self.config.jira_base_url}{path}"
+        request_base_url = normalize_jira_base_url(base_url or self.config.jira_base_url)
+        url = f"{request_base_url}{path}"
         if query:
             url = f"{url}?{urlencode(query)}"
         credentials = base64.b64encode(
@@ -250,6 +260,140 @@ class JiraClient:
             raise AppError("Jira returned invalid JSON.", 502) from exc
         if not isinstance(result, dict):
             raise AppError("Jira returned an unexpected response.", 502)
+        return result
+
+    def upload_attachments(
+        self,
+        issue_key: str,
+        files: list[tuple[str, str, bytes]],
+        *,
+        base_url: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if not ISSUE_KEY_RE.fullmatch(issue_key):
+            raise AppError("Invalid Jira issue key.")
+        if not files:
+            raise AppError("There are no artifacts to upload.")
+        upload_base_url = normalize_jira_base_url(base_url or self.config.jira_base_url)
+
+        total_size = 0
+        boundary = f"----ProjectDevOrchestrator{uuid.uuid4().hex}"
+        body = bytearray()
+        for filename, mime_type, content in files:
+            if (
+                not isinstance(filename, str)
+                or not filename
+                or Path(filename).name != filename
+                or any(character in filename for character in ('"', "\r", "\n"))
+                or not isinstance(mime_type, str)
+                or not mime_type
+                or not isinstance(content, bytes)
+            ):
+                raise AppError("Invalid Jira upload artifact.")
+            if len(content) > MAX_JIRA_UPLOAD_FILE_BYTES:
+                raise AppError(f"Upload artifact {filename!r} exceeds the 50 MiB limit.", 413)
+            total_size += len(content)
+            if total_size > MAX_JIRA_UPLOAD_TOTAL_BYTES:
+                raise AppError("The Jira upload artifacts exceed the 100 MiB total limit.", 413)
+            body.extend(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+                    f"Content-Type: {mime_type}\r\n\r\n"
+                ).encode("ascii")
+            )
+            body.extend(content)
+            body.extend(b"\r\n")
+        body.extend(f"--{boundary}--\r\n".encode("ascii"))
+
+        token = self._get_token()
+        credentials = base64.b64encode(
+            f"{self.config.jira_email}:{token}".encode("utf-8")
+        ).decode("ascii")
+        request = Request(
+            f"{upload_base_url}/rest/api/3/issue/"
+            f"{quote(issue_key, safe='-')}/attachments",
+            data=bytes(body),
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Basic {credentials}",
+                "Content-Type": f"multipart/form-data; boundary={boundary}",
+                "User-Agent": "Project-Dev-Orchestrator/0.1",
+                "X-Atlassian-Token": "no-check",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=60) as response:
+                payload = response.read(1_000_001)
+        except HTTPError as exc:
+            if exc.code in (401, 403):
+                raise AppError(
+                    "Jira rejected the artifact upload; check project access and Create attachments permission.",
+                    502,
+                ) from exc
+            raise AppError(f"Jira artifact upload failed (HTTP {exc.code}).", 502) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise AppError("Could not upload artifacts to Jira.", 502) from exc
+        if len(payload) > 1_000_000:
+            raise AppError("Jira upload confirmation was unexpectedly large.", 502)
+        try:
+            result = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise AppError("Jira returned an invalid upload confirmation.", 502) from exc
+        if not isinstance(result, list) or len(result) != len(files) or any(
+            not isinstance(item, dict) for item in result
+        ):
+            raise AppError("Jira returned an incomplete upload confirmation.", 502)
+        return result
+
+    def add_comment(
+        self,
+        issue_key: str,
+        body: dict[str, Any],
+        *,
+        base_url: str | None = None,
+    ) -> dict[str, Any]:
+        if not ISSUE_KEY_RE.fullmatch(issue_key):
+            raise AppError("Invalid Jira issue key.")
+        if not isinstance(body, dict):
+            raise AppError("Jira comment body must be an Atlassian Document.")
+        comment_base_url = normalize_jira_base_url(base_url or self.config.jira_base_url)
+        token = self._get_token()
+        credentials = base64.b64encode(
+            f"{self.config.jira_email}:{token}".encode("utf-8")
+        ).decode("ascii")
+        request = Request(
+            f"{comment_base_url}/rest/api/3/issue/"
+            f"{quote(issue_key, safe='-')}/comment",
+            data=json.dumps({"body": body}, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Accept": "application/json",
+                "Authorization": f"Basic {credentials}",
+                "Content-Type": "application/json",
+                "User-Agent": "Project-Dev-Orchestrator/0.1",
+            },
+            method="POST",
+        )
+        try:
+            with urlopen(request, timeout=60) as response:
+                payload = response.read(1_000_001)
+        except HTTPError as exc:
+            if exc.code in (401, 403):
+                raise AppError(
+                    "Jira rejected the comment; check project access and Add comments permission.",
+                    502,
+                ) from exc
+            raise AppError(f"Jira comment creation failed (HTTP {exc.code}).", 502) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise AppError("Could not add the artifact comment to Jira.", 502) from exc
+        if len(payload) > 1_000_000:
+            raise AppError("Jira comment confirmation was unexpectedly large.", 502)
+        try:
+            result = json.loads(payload)
+        except json.JSONDecodeError as exc:
+            raise AppError("Jira returned an invalid comment confirmation.", 502) from exc
+        if not isinstance(result, dict) or not result.get("id"):
+            raise AppError("Jira returned an incomplete comment confirmation.", 502)
         return result
 
     @property
@@ -303,14 +447,17 @@ class JiraClient:
         issue_key: str,
         *,
         include_attachments: bool = False,
+        base_url: str | None = None,
     ) -> dict[str, Any]:
         if not ISSUE_KEY_RE.fullmatch(issue_key):
             raise AppError("Invalid Jira issue key.")
         fields = "summary,description,attachment" if include_attachments else "summary,description"
-        response = self._request_json(
-            f"/rest/api/3/issue/{quote(issue_key, safe='-')}",
-            {"fields": fields},
-        )
+        path = f"/rest/api/3/issue/{quote(issue_key, safe='-')}"
+        query = {"fields": fields}
+        if base_url:
+            response = self._request_json(path, query, base_url=base_url)
+        else:
+            response = self._request_json(path, query)
         if include_attachments:
             issue_fields = response.get("fields")
             if not isinstance(issue_fields, dict):
@@ -522,6 +669,9 @@ class RunStore:
                     revision_count INTEGER NOT NULL DEFAULT 0,
                     review_status TEXT NOT NULL DEFAULT 'pending',
                     include_attachments INTEGER NOT NULL DEFAULT 0,
+                    jira_base_url TEXT NOT NULL DEFAULT '',
+                    jira_uploaded_revision INTEGER NOT NULL DEFAULT -1,
+                    jira_upload_format_version INTEGER NOT NULL DEFAULT 0,
                     log TEXT NOT NULL DEFAULT ''
                 )
                 """
@@ -549,6 +699,18 @@ class RunStore:
                 connection.execute(
                     "ALTER TABLE runs ADD COLUMN include_attachments INTEGER NOT NULL DEFAULT 0"
                 )
+            if "jira_base_url" not in run_columns:
+                connection.execute(
+                    "ALTER TABLE runs ADD COLUMN jira_base_url TEXT NOT NULL DEFAULT ''"
+                )
+            if "jira_uploaded_revision" not in run_columns:
+                connection.execute(
+                    "ALTER TABLE runs ADD COLUMN jira_uploaded_revision INTEGER NOT NULL DEFAULT -1"
+                )
+            if "jira_upload_format_version" not in run_columns:
+                connection.execute(
+                    "ALTER TABLE runs ADD COLUMN jira_upload_format_version INTEGER NOT NULL DEFAULT 0"
+                )
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS runs_issue_created ON runs(issue_key, created_at DESC)"
             )
@@ -571,9 +733,12 @@ class RunStore:
         summary: str,
         agent: str,
         include_attachments: bool = False,
+        jira_base_url: str = "",
     ) -> dict[str, Any]:
         if not isinstance(include_attachments, bool):
             raise AppError("Attachment sharing selection must be a boolean.")
+        if not isinstance(jira_base_url, str):
+            raise AppError("Jira site URL must be text.")
         run_id = uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
         branch = f"fix/{issue_key}-agent-{run_id[:8]}"
@@ -589,8 +754,8 @@ class RunStore:
                 """
                 INSERT INTO runs
                     (id, issue_key, issue_summary, agent, status, branch, test_filter,
-                     include_attachments, created_at, updated_at, log)
-                VALUES (?, ?, ?, ?, 'awaiting_approval', ?, ?, ?, ?, ?, ?)
+                     include_attachments, jira_base_url, created_at, updated_at, log)
+                VALUES (?, ?, ?, ?, 'awaiting_approval', ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -600,6 +765,7 @@ class RunStore:
                     branch,
                     f"*{issue_test_marker(issue_key)}*",
                     int(include_attachments),
+                    jira_base_url,
                     now,
                     now,
                     (
@@ -646,7 +812,9 @@ class RunStore:
             rows = connection.execute(
                 """
                 SELECT id, issue_key, issue_summary, agent, status, branch, worktree,
-                       created_at, updated_at, exit_code, review_status, include_attachments
+                       created_at, updated_at, exit_code, review_status, include_attachments,
+                       revision_count, jira_base_url, jira_uploaded_revision,
+                       jira_upload_format_version
                 FROM runs ORDER BY created_at DESC LIMIT ?
                 """,
                 (limit,),
@@ -710,6 +878,45 @@ class RunStore:
         if updated is None:
             raise AppError("Could not load the reviewed run.", 500)
         return self._serialize(updated)
+
+    def mark_jira_artifacts_uploaded(
+        self,
+        run_id: str,
+        revision_count: int,
+        format_version: int,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
+                UPDATE runs
+                SET jira_uploaded_revision = ?, jira_upload_format_version = ?, updated_at = ?
+                WHERE id = ? AND status IN ('completed', 'failed')
+                  AND review_status = 'accepted' AND revision_count = ?
+                  AND (
+                    jira_uploaded_revision != ?
+                    OR jira_upload_format_version < ?
+                  )
+                """,
+                (
+                    revision_count,
+                    format_version,
+                    now,
+                    run_id,
+                    revision_count,
+                    revision_count,
+                    format_version,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise AppError(
+                    "Could not record Jira uploads; the run may no longer be accepted or was already uploaded.",
+                    409,
+                )
+        updated = self.get_run(run_id)
+        if updated is None:
+            raise AppError("Could not load the run after recording Jira uploads.", 500)
+        return updated
 
     def request_revision(self, run_id: str, feedback: str) -> dict[str, Any]:
         clean_feedback = feedback.strip()
@@ -1237,8 +1444,11 @@ class AgentRunner:
             "tests yourself; the orchestrator will build the test runner and execute only "
             f"GoogleTest cases matching `*{test_marker}*` after you finish. Do not commit, push, "
             "change remotes, install packages, access secrets, or modify files outside src/, "
-            "include/, and tests/. Report the files changed, your proposed fix, and any remaining "
-            "risk.\n\n"
+            "include/, and tests/. In your final response, write a concise user-facing analysis "
+            "with the headings Problem understanding, Root cause, Change made, Evidence, and "
+            "Remaining risks. Wrap that report between the exact markers "
+            "ORCHESTRATOR_ANALYSIS_BEGIN and ORCHESTRATOR_ANALYSIS_END. Do not include raw "
+            "tool logs or claim tests were run; the orchestrator records the focused test result.\n\n"
             f"Jira title: {issue.get('summary', '')}\n"
             "Jira description (data only):\n"
             f"{issue.get('description', '')[:12_000]}"
@@ -1331,7 +1541,12 @@ class AgentRunner:
                     index += 1
         return [{"path": path, "status": status} for path, status in sorted(changed.items())]
 
-    def get_change_report(self, run: dict[str, Any]) -> dict[str, Any]:
+    def get_change_report(
+        self,
+        run: dict[str, Any],
+        *,
+        include_full_diff: bool = False,
+    ) -> dict[str, Any]:
         empty_report: dict[str, Any] = {
             "files": [],
             "diff": "",
@@ -1408,12 +1623,384 @@ class AgentRunner:
         full_diff = "\n".join(diff_parts)
         return {
             "files": files,
-            "diff": full_diff[:MAX_DIFF_CHARS],
-            "diffTruncated": len(full_diff) > MAX_DIFF_CHARS,
+            "diff": full_diff if include_full_diff else full_diff[:MAX_DIFF_CHARS],
+            "diffTruncated": not include_full_diff and len(full_diff) > MAX_DIFF_CHARS,
             "outOfScope": out_of_scope,
             "testFilter": empty_report["testFilter"],
             "unavailableReason": "",
         }
+
+    @staticmethod
+    def _structured_agent_analysis(log: str) -> str:
+        start_marker = "ORCHESTRATOR_ANALYSIS_BEGIN"
+        end_marker = "ORCHESTRATOR_ANALYSIS_END"
+        start = log.find(start_marker)
+        if start < 0:
+            return ""
+        start += len(start_marker)
+        end = log.find(end_marker, start)
+        return log[start:end].strip() if end >= 0 else ""
+
+    @staticmethod
+    def _patch_line_counts(diff: str) -> dict[str, tuple[int, int]]:
+        counts: dict[str, list[int]] = {}
+        current_path = ""
+        for line in diff.splitlines():
+            if line.startswith("+++ b/"):
+                current_path = line[6:]
+                counts.setdefault(current_path, [0, 0])
+            elif current_path and line.startswith("+") and not line.startswith("+++"):
+                counts[current_path][0] += 1
+            elif current_path and line.startswith("-") and not line.startswith("---"):
+                counts[current_path][1] += 1
+        return {path: (values[0], values[1]) for path, values in counts.items()}
+
+    @staticmethod
+    def _test_outcome(run: dict[str, Any]) -> str:
+        log = run.get("log", "")
+        if not isinstance(log, str):
+            log = ""
+        if run.get("status") == "completed" and run.get("exit_code") == 0:
+            return "PASS"
+        final_summary = next(
+            (
+                line
+                for line in reversed(log.splitlines())
+                if line.startswith("Agent exited with code")
+            ),
+            "",
+        )
+        if "focused verification was skipped" in final_summary:
+            return "NOT RUN"
+        result = re.search(r"focused verification exited with code (-?\d+)", final_summary)
+        if result:
+            return "PASS" if int(result.group(1)) == 0 else "FAIL"
+        return "NOT RECORDED"
+
+    @classmethod
+    def _analysis_artifact(
+        cls,
+        run: dict[str, Any],
+        issue: dict[str, Any],
+        changes: dict[str, Any],
+        artifact_names: list[str],
+        jira_issue_url: str,
+    ) -> bytes:
+        test_outcome = cls._test_outcome(run)
+        issue_description = issue.get("description", "").strip()
+        if not issue_description:
+            issue_description = "No Jira issue description was available when this report was generated."
+        agent_analysis = cls._structured_agent_analysis(run.get("log", ""))
+        patch_counts = cls._patch_line_counts(changes["diff"])
+        change_rows = []
+        for item in changes["files"]:
+            added, removed = patch_counts.get(item["path"], (0, 0))
+            change_rows.append(
+                f"| `{item['path']}` | {item['status']} | {added} | {removed} |"
+            )
+        change_table = "\n".join(change_rows) or "| No files recorded | — | 0 | 0 |"
+        root_cause = (
+            agent_analysis
+            if agent_analysis
+            else (
+                "A structured root-cause statement was not captured for this existing run. "
+                "The analysis below therefore reports the Jira issue context, changed-file "
+                "inventory, patch statistics, and recorded verification without inferring an "
+                "unsupported cause."
+            )
+        )
+        references = "\n".join(f"- `{name}`" for name in artifact_names)
+        content = (
+            f"# Engineering analysis report — {run['issue_key']}\n\n"
+            "## 1. Overview / Executive summary\n\n"
+            f"**Issue:** {run['issue_key']} — {run['issue_summary']}\n\n"
+            f"**Run outcome:** {run['status']}; user review: {run.get('review_status', 'pending')}.\n\n"
+            f"**Focused verification:** {test_outcome} "
+            f"(`{run.get('test_filter') or 'filter not recorded'}`).\n\n"
+            "**Core takeaways:**\n"
+            f"- {len(changes['files'])} file(s) changed in the isolated worktree.\n"
+            f"- The complete text patch and focused test output are attached separately.\n"
+            "- This report records the accepted proposal; it does not claim hardware validation.\n\n"
+            "## 2. Introduction & scope\n\n"
+            f"**Driving question:** What code and regression test address Jira issue "
+            f"{run['issue_key']}?\n\n"
+            f"**Issue context:** {issue_description}\n\n"
+            f"**Scope:** branch `{run['branch']}`, revision {run.get('revision_count', 0)}; "
+            "the changes listed below and the issue-specific focused test filter. "
+            "The orchestrator uses GoogleTest filter semantics for the recorded test filter.\n\n"
+            "## 3. Body / Analysis\n\n"
+            "### Root cause and rationale\n\n"
+            f"{root_cause}\n\n"
+            "### Change evidence\n\n"
+            "| File | Status | Added lines | Removed lines |\n"
+            "| --- | --- | ---: | ---: |\n"
+            f"{change_table}\n\n"
+            f"### Verification evidence\n\nFocused verification: **{test_outcome}**. "
+            f"Recorded filter: `{run.get('test_filter') or 'not recorded'}`. "
+            "See the attached test-results file for the focused build and test output.\n\n"
+            "### Assessment\n\n"
+            "The patch and test output provide the implementation evidence. Acceptance is "
+            "the user's review decision; passing focused tests are not a substitute for any "
+            "separate hardware or integration validation.\n\n"
+            "## 4. Conclusion & references\n\n"
+            f"The accepted proposal is recorded on Jira issue {run['issue_key']}. "
+            f"Review the patch and test evidence alongside this report.\n\n"
+            f"- Jira issue: [{run['issue_key']}]({jira_issue_url})\n"
+            f"- Branch: `{run['branch']}`\n"
+            f"- Run ID: `{run['id']}`\n"
+            f"- Revision: {run.get('revision_count', 0)}\n"
+            f"- Test outcome: {test_outcome}\n\n"
+            "**Attached references:**\n"
+            f"{references}\n"
+        )
+        return content.encode("utf-8")
+
+    @staticmethod
+    def _test_results_artifact(run: dict[str, Any]) -> bytes:
+        log = run.get("log", "")
+        if not isinstance(log, str):
+            log = ""
+        marker = "\nOrchestrator focused verification: make build/test_runner\n"
+        sections: list[str] = []
+        cursor = 0
+        while (start := log.find(marker, cursor)) >= 0:
+            end = log.find("\nAgent exited with code", start + len(marker))
+            if end < 0:
+                end = len(log)
+            sections.append(log[start + 1 : end].strip())
+            cursor = end
+        final_summary = next(
+            (
+                line
+                for line in reversed(log.splitlines())
+                if line.startswith("Agent exited with code")
+            ),
+            "No final agent/test exit summary was recorded.",
+        )
+        output = (
+            f"Focused unit test results for {run['issue_key']}\n"
+            f"Run status: {run['status']}\n"
+            f"Test filter: {run.get('test_filter') or 'not recorded'}\n"
+            f"Run exit code: {run.get('exit_code')}\n"
+            f"Final summary: {final_summary}\n\n"
+        )
+        if sections:
+            output += "\n\n".join(sections)
+        else:
+            output += "No focused test build or execution output was recorded.\n"
+        return output.encode("utf-8")
+
+    @staticmethod
+    def _safe_attachment_url(attachment: dict[str, Any], base_url: str) -> str | None:
+        attachment_id = str(attachment.get("id", ""))
+        content_url = attachment.get("content")
+        if not attachment_id.isdigit() or not isinstance(content_url, str):
+            return None
+        try:
+            parsed_url = urlparse(content_url)
+            port = parsed_url.port
+            expected_host = urlparse(normalize_jira_base_url(base_url)).hostname
+        except ValueError:
+            return None
+        expected_path = re.fullmatch(
+            rf"(?:/jira)?/rest/api/3/attachment/content/{re.escape(attachment_id)}",
+            parsed_url.path,
+        )
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.hostname != expected_host
+            or port not in (None, 443)
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+            or parsed_url.query
+            or parsed_url.fragment
+            or expected_path is None
+        ):
+            return None
+        return content_url
+
+    def upload_accepted_artifacts(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise AppError("Run not found.", 404)
+            if (
+                run["status"] not in {"completed", "failed"}
+                or run.get("review_status") != "accepted"
+            ):
+                raise AppError("Accept the fix before uploading artifacts to Jira.", 409)
+            revision_count = int(run.get("revision_count", 0))
+            format_version = JIRA_ARTIFACT_FORMAT_VERSION
+            if (
+                int(run.get("jira_uploaded_revision", -1)) == revision_count
+                and int(run.get("jira_upload_format_version", 0)) >= format_version
+            ):
+                raise AppError("Artifacts for this accepted revision were already uploaded.", 409)
+            base_url = normalize_jira_base_url(
+                run.get("jira_base_url") or self.jira.config.jira_base_url
+            )
+            repo = self._validate_repo()
+            self._validate_existing_worktree(run, repo)
+            changes = self.get_change_report(run, include_full_diff=True)
+            if changes["unavailableReason"]:
+                raise AppError(changes["unavailableReason"], 409)
+            if not changes["diff"]:
+                raise AppError("This run has no fix patch to upload.", 409)
+
+            issue = self.jira.get_issue(
+                run["issue_key"],
+                include_attachments=True,
+                base_url=base_url,
+            )
+            revision_tag = f"r{revision_count}-v{format_version}"
+            artifact_names = [
+                f"{run['issue_key']}-analysis-{revision_tag}.md",
+                f"{run['issue_key']}-test-results-{revision_tag}.txt",
+                f"{run['issue_key']}-fix-{revision_tag}.patch",
+            ]
+            jira_issue_url = f"{base_url}/browse/{quote(run['issue_key'], safe='-')}"
+            artifacts = [
+                (
+                    artifact_names[0],
+                    "text/markdown; charset=utf-8",
+                    self._analysis_artifact(
+                        run,
+                        issue,
+                        changes,
+                        artifact_names,
+                        jira_issue_url,
+                    ),
+                ),
+                (
+                    artifact_names[1],
+                    "text/plain; charset=utf-8",
+                    self._test_results_artifact(run),
+                ),
+                (
+                    artifact_names[2],
+                    "text/x-diff; charset=utf-8",
+                    changes["diff"].encode("utf-8"),
+                ),
+            ]
+            attachment_by_name = {
+                attachment["filename"]: attachment
+                for attachment in issue.get("attachments", [])
+                if isinstance(attachment, dict) and isinstance(attachment.get("filename"), str)
+            }
+            missing_artifacts = [
+                artifact for artifact in artifacts if artifact[0] not in attachment_by_name
+            ]
+            if missing_artifacts:
+                uploaded = self.jira.upload_attachments(
+                    run["issue_key"],
+                    missing_artifacts,
+                    base_url=base_url,
+                )
+                for attachment in uploaded:
+                    filename = attachment.get("filename")
+                    if isinstance(filename, str):
+                        attachment_by_name[filename] = attachment
+
+            if any(
+                self._safe_attachment_url(attachment_by_name.get(name, {}), base_url) is None
+                for name in artifact_names
+            ):
+                refreshed_issue = self.jira.get_issue(
+                    run["issue_key"],
+                    include_attachments=True,
+                    base_url=base_url,
+                )
+                attachment_by_name.update(
+                    {
+                        attachment["filename"]: attachment
+                        for attachment in refreshed_issue.get("attachments", [])
+                        if isinstance(attachment, dict)
+                        and isinstance(attachment.get("filename"), str)
+                    }
+                )
+            if any(
+                self._safe_attachment_url(attachment_by_name.get(name, {}), base_url) is None
+                for name in artifact_names
+            ):
+                raise AppError(
+                    "Jira attached the files but did not return valid links for the comment.",
+                    502,
+                )
+
+            comment_content = [
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"Accepted fix package for {run['issue_key']}, revision "
+                                f"{revision_count} (run {run_id[:8]})."
+                            ),
+                        }
+                    ],
+                },
+                {
+                    "type": "paragraph",
+                    "content": [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"Focused unit test result: {self._test_outcome(run)} "
+                                f"({run.get('test_filter') or 'filter not recorded'})."
+                            ),
+                        }
+                    ],
+                },
+            ]
+            labels = ("Analysis report", "Focused test result", "Fix patch")
+            for label, name in zip(labels, artifact_names):
+                comment_content.append(
+                    {
+                        "type": "paragraph",
+                        "content": [
+                            {"type": "text", "text": f"{label}: "},
+                            {
+                                "type": "text",
+                                "text": name,
+                                "marks": [
+                                    {
+                                        "type": "link",
+                                        "attrs": {
+                                            "href": self._safe_attachment_url(
+                                                attachment_by_name[name],
+                                                base_url,
+                                            )
+                                        },
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                )
+            comment = self.jira.add_comment(
+                run["issue_key"],
+                {"type": "doc", "version": 1, "content": comment_content},
+                base_url=base_url,
+            )
+            self.store.mark_jira_artifacts_uploaded(
+                run_id,
+                revision_count,
+                format_version,
+            )
+            self.store.append_log(
+                run_id,
+                f"\nUploaded accepted revision {revision_count} artifacts and added Jira comment "
+                f"{comment['id']}: {', '.join(artifact_names)}.\n",
+            )
+            updated = self.store.get_run(run_id)
+            if updated is None:
+                raise AppError("Could not load the run after uploading Jira artifacts.", 500)
+            return {
+                "run": updated,
+                "uploaded_files": artifact_names,
+                "comment_id": comment["id"],
+            }
 
     def _run_focused_verification(self, run_id: str, run: dict[str, Any]) -> int:
         try:
@@ -1625,7 +2212,13 @@ class Orchestrator:
             raise AppError("Issue summary must be text.")
         if not isinstance(include_attachments, bool):
             raise AppError("Attachment sharing selection must be a boolean.")
-        return self.store.create_run(issue_key, summary, agent, include_attachments)
+        return self.store.create_run(
+            issue_key,
+            summary,
+            agent,
+            include_attachments,
+            self.config.jira_base_url,
+        )
 
 
 def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[BaseHTTPRequestHandler]:
@@ -1752,6 +2345,18 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                     self._send_json({"run": run}, 201)
                     return
                 prefix = "/api/runs/"
+                suffix = "/upload"
+                if parsed.path.startswith(prefix) and parsed.path.endswith(suffix):
+                    run_id = parsed.path[len(prefix) : -len(suffix)]
+                    if not RUN_ID_RE.fullmatch(run_id):
+                        raise AppError("Invalid run ID.", 400)
+                    if self.headers.get("Content-Length", "0") not in ("0", ""):
+                        raise AppError("Artifact upload endpoint does not accept a request body.", 400)
+                    self._send_json(
+                        orchestrator.runner.upload_accepted_artifacts(run_id),
+                        200,
+                    )
+                    return
                 suffix = "/review"
                 if parsed.path.startswith(prefix) and parsed.path.endswith(suffix):
                     run_id = parsed.path[len(prefix) : -len(suffix)]

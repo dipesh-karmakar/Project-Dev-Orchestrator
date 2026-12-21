@@ -30,6 +30,13 @@ tabs.
   **Request changes**. Acceptance is recorded separately from agent and test
   status; revision feedback appears only after **Request changes** is selected.
   After approval, the agent continues on the same branch and worktree.
+- After accepting a fix, **Upload to Jira** attaches an analysis report, the
+  focused test output, and the complete text patch to the issue, then adds a
+  Jira comment linking all three. The report uses Overview / Executive Summary,
+  Introduction & Scope, Body / Analysis, and Conclusion & References sections.
+  The button is disabled until acceptance and remains marked uploaded for that
+  revision and report format. Uploads are limited to 50 MiB per file and 100 MiB
+  total.
 - Each run receives only its assigned Jira issue. The agent is instructed not to
   change unrelated issues, and changes outside `src/`, `include/`, and `tests/`
   fail verification.
@@ -47,8 +54,9 @@ tabs.
 - The dashboard binds to `127.0.0.1`; it does not expose a network listener.
 
 This is an early prototype, not a production service. It has no user accounts,
-multi-user authorization, Jira write-back, PR creation, or cleanup UI for old
-worktrees. Run it only on a trusted local machine.
+multi-user authorization, general Jira issue editing/comments, PR creation, or
+cleanup UI for old worktrees. Jira artifact uploads are limited to the explicit
+post-acceptance action described above. Run it only on a trusted local machine.
 
 ## Requirements
 
@@ -114,8 +122,9 @@ printf '%s' "$JIRA_TOKEN" | secret-tool store \
 unset JIRA_TOKEN
 ```
 
-The token needs permission to browse the configured Jira project. The app uses
-Jira REST API v3 with HTTP Basic authentication (account email + API token).
+The token needs permission to browse the configured Jira project, create
+attachments, and add comments. The app uses Jira REST API v3 with HTTP Basic
+authentication (account email + API token).
 Treat the token like a password: do not put it directly in command arguments or
 share verbose `curl` output, which can expose the `Authorization` header. If a
 token is exposed, revoke it and store a replacement in the keyring. The app
@@ -159,6 +168,10 @@ python3 -m py_compile app.py tests/test_app.py
 - Mutating API endpoints require a same-origin browser request.
 - Jira issue text is treated as untrusted input and inserted into the page as
   text, not HTML.
+- Jira artifact uploads require explicit user acceptance and a separate
+  **Upload to Jira** action. They attach only the generated analysis, focused
+  test results, and patch for that accepted run, then add a comment linking
+  those attachments.
 - The agent is not given all-tools permissions, built-in MCP servers, Git
   commands, or push/commit access. It can read/write its worktree. The
   orchestrator independently builds the test runner and runs only the tests

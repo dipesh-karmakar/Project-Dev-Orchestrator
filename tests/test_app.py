@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import sqlite3
 import subprocess
@@ -191,6 +192,72 @@ class JiraAuthenticationTests(unittest.TestCase):
         )
         self.assertEqual("*/*", open_url.call_args.args[0].get_header("Accept"))
 
+    def test_uploads_multiple_artifacts_as_jira_multipart_attachments(self):
+        self.client._token = "test-token"
+        response_body = json.dumps(
+            [
+                {
+                    "id": "101",
+                    "filename": "BS-3-analysis.md",
+                    "content": "https://another-site.atlassian.net/rest/api/3/attachment/content/101",
+                },
+                {
+                    "id": "102",
+                    "filename": "BS-3-fix.patch",
+                    "content": "https://another-site.atlassian.net/rest/api/3/attachment/content/102",
+                },
+            ]
+        ).encode("utf-8")
+        artifacts = [
+            ("BS-3-analysis.md", "text/markdown", b"# Analysis"),
+            ("BS-3-fix.patch", "text/x-diff", b"diff --git a/file b/file"),
+        ]
+
+        with patch("app.urlopen", return_value=io.BytesIO(response_body)) as open_url:
+            result = self.client.upload_attachments(
+                "BS-3",
+                artifacts,
+                base_url="https://another-site.atlassian.net",
+            )
+
+        request = open_url.call_args.args[0]
+        headers = {key.lower(): value for key, value in request.header_items()}
+        self.assertEqual(
+            "https://another-site.atlassian.net/rest/api/3/issue/BS-3/attachments",
+            request.full_url,
+        )
+        self.assertEqual("POST", request.get_method())
+        self.assertEqual("no-check", headers["x-atlassian-token"])
+        self.assertIn("multipart/form-data; boundary=", headers["content-type"])
+        self.assertIn(b'filename="BS-3-analysis.md"', request.data)
+        self.assertIn(b'filename="BS-3-fix.patch"', request.data)
+        self.assertEqual(2, len(result))
+
+    def test_adds_jira_comment_with_atlassian_document_body(self):
+        self.client._token = "test-token"
+        response_body = json.dumps({"id": "12345"}).encode("utf-8")
+        body = {
+            "type": "doc",
+            "version": 1,
+            "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Uploaded"}]}],
+        }
+
+        with patch("app.urlopen", return_value=io.BytesIO(response_body)) as open_url:
+            result = self.client.add_comment(
+                "BS-3",
+                body,
+                base_url="https://another-site.atlassian.net",
+            )
+
+        request = open_url.call_args.args[0]
+        self.assertEqual(
+            "https://another-site.atlassian.net/rest/api/3/issue/BS-3/comment",
+            request.full_url,
+        )
+        self.assertEqual("POST", request.get_method())
+        self.assertEqual(body, json.loads(request.data)["body"])
+        self.assertEqual("12345", result["id"])
+
     def test_attachment_content_url_must_belong_to_the_configured_jira_site(self):
         self.client._token = "test-token"
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -280,6 +347,7 @@ class JiraUrlConfigTests(unittest.TestCase):
             }
         )
         self.assertEqual(1, run["include_attachments"])
+        self.assertEqual(self.config.jira_base_url, run["jira_base_url"])
 
         with self.assertRaises(AppError):
             orchestrator.create_assignment(
@@ -363,6 +431,35 @@ class HttpResponseTests(unittest.TestCase):
         handler.send_response.assert_called_once_with(200)
         self.assertIn(b'"review_status": "accepted"', handler.wfile.getvalue())
 
+    def test_artifact_upload_endpoint_forwards_run_id_to_the_runner(self):
+        run_id = "c" * 32
+        orchestrator = Mock()
+        orchestrator.runner.upload_accepted_artifacts.return_value = {
+            "run": {"id": run_id},
+            "uploaded_files": [
+                "BS-3-analysis-r0-v2.md",
+                "BS-3-test-results-r0-v2.txt",
+                "BS-3-fix-r0-v2.patch",
+            ],
+            "comment_id": "12345",
+        }
+        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler = object.__new__(handler_type)
+        handler.path = f"/api/runs/{run_id}/upload"
+        handler.headers = Message()
+        handler.rfile = io.BytesIO()
+        handler.wfile = io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler._check_local_request = Mock()
+
+        handler.do_POST()
+
+        orchestrator.runner.upload_accepted_artifacts.assert_called_once_with(run_id)
+        handler.send_response.assert_called_once_with(200)
+        self.assertIn(b'"uploaded_files"', handler.wfile.getvalue())
+
 
 class RunStoreTests(unittest.TestCase):
     def setUp(self):
@@ -377,6 +474,9 @@ class RunStoreTests(unittest.TestCase):
         self.assertEqual("awaiting_approval", run["status"])
         self.assertEqual("pending", run["review_status"])
         self.assertEqual(0, run["include_attachments"])
+        self.assertEqual("", run["jira_base_url"])
+        self.assertEqual(-1, run["jira_uploaded_revision"])
+        self.assertEqual(0, run["jira_upload_format_version"])
         self.assertEqual(f"fix/BS-1-agent-{run['id'][:8]}", run["branch"])
         self.assertEqual("*BS1_*", run["test_filter"])
 
@@ -404,6 +504,19 @@ class RunStoreTests(unittest.TestCase):
         reopened = self.store.set_review_status(run["id"], "pending")
         self.assertEqual("completed", reopened["status"])
         self.assertEqual("pending", reopened["review_status"])
+
+    def test_uploaded_revision_is_recorded_and_cannot_be_uploaded_twice(self):
+        run = self.store.create_run("BS-3", "Example", "github-copilot")
+        self.store.transition(run["id"], "running", worktree="/tmp/BS-3")
+        self.store.transition(run["id"], "completed", exit_code=0)
+        self.store.set_review_status(run["id"], "accepted")
+
+        uploaded = self.store.mark_jira_artifacts_uploaded(run["id"], 0, 2)
+
+        self.assertEqual(0, uploaded["jira_uploaded_revision"])
+        self.assertEqual(2, uploaded["jira_upload_format_version"])
+        with self.assertRaises(AppError):
+            self.store.mark_jira_artifacts_uploaded(run["id"], 0, 2)
 
     def test_log_is_persisted(self):
         run = self.store.create_run("BS-4", "Example", "github-copilot")
@@ -483,6 +596,7 @@ class RunStoreTests(unittest.TestCase):
         self.assertEqual(0, run["revision_count"])
         self.assertEqual("pending", run["review_status"])
         self.assertEqual(0, run["include_attachments"])
+        self.assertEqual(-1, run["jira_uploaded_revision"])
 
 
 class ConfigTests(unittest.TestCase):
@@ -517,6 +631,8 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("new GoogleTest case whose test name contains `BS1_`", command[-1])
         self.assertIn("Do not rename, delete, or weaken existing tests", command[-1])
         self.assertIn("Do not execute tests yourself", command[-1])
+        self.assertIn("ORCHESTRATOR_ANALYSIS_BEGIN", command[-1])
+        self.assertIn("ORCHESTRATOR_ANALYSIS_END", command[-1])
         self.assertNotIn("--allow-tool=shell(make test)", command)
 
     def test_revision_feedback_is_added_to_issue_scoped_prompt(self):
@@ -867,7 +983,12 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.worktree_root.mkdir()
 
         self.store = RunStore(self.root / "state" / "runs.sqlite3")
-        self.run = self.store.create_run("BS-8", "Revision test", "github-copilot")
+        self.run = self.store.create_run(
+            "BS-8",
+            "Revision test",
+            "github-copilot",
+            jira_base_url="https://example.atlassian.net",
+        )
         subprocess.run(
             [
                 "git",
@@ -955,6 +1076,80 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertEqual("failed", reopened["status"])
         self.assertEqual("pending", reopened["review_status"])
         self.assertIn("Review reopened by the user", reopened["log"])
+
+    def test_artifacts_upload_only_after_acceptance_and_include_report_test_and_patch(self):
+        with self.assertRaises(AppError):
+            self.runner.upload_accepted_artifacts(self.run["id"])
+        self.jira.upload_attachments.assert_not_called()
+
+        self.store.append_log(
+            self.run["id"],
+            "\nOrchestrator focused verification: make build/test_runner\n"
+            "[ RUN      ] BS8_Regression\n"
+            "[  FAILED  ] BS8_Regression\n"
+            "Agent exited with code 0; focused verification exited with code 1; "
+            "final status is failed.\n",
+        )
+        self.runner.update_review(self.run["id"], "accept")
+        self.store.mark_jira_artifacts_uploaded(self.run["id"], 0, 1)
+        self.jira.upload_attachments.return_value = [
+            {
+                "id": "101",
+                "filename": "BS-8-analysis-r0-v2.md",
+                "content": "https://example.atlassian.net/rest/api/3/attachment/content/101",
+            },
+            {
+                "id": "102",
+                "filename": "BS-8-test-results-r0-v2.txt",
+                "content": "https://example.atlassian.net/rest/api/3/attachment/content/102",
+            },
+            {
+                "id": "103",
+                "filename": "BS-8-fix-r0-v2.patch",
+                "content": "https://example.atlassian.net/rest/api/3/attachment/content/103",
+            },
+        ]
+        self.jira.add_comment.return_value = {"id": "12345"}
+
+        result = self.runner.upload_accepted_artifacts(self.run["id"])
+
+        self.assertEqual(
+            [
+                "BS-8-analysis-r0-v2.md",
+                "BS-8-test-results-r0-v2.txt",
+                "BS-8-fix-r0-v2.patch",
+            ],
+            result["uploaded_files"],
+        )
+        uploaded_artifacts = self.jira.upload_attachments.call_args.args[1]
+        self.assertEqual(
+            "https://example.atlassian.net",
+            self.jira.upload_attachments.call_args.kwargs["base_url"],
+        )
+        report = uploaded_artifacts[0][2].decode()
+        for heading in (
+            "## 1. Overview / Executive summary",
+            "## 2. Introduction & scope",
+            "## 3. Body / Analysis",
+            "## 4. Conclusion & references",
+        ):
+            self.assertIn(heading, report)
+        self.assertNotIn("[ RUN      ]", report)
+        self.assertIn("BS8_Regression", uploaded_artifacts[1][2].decode())
+        self.assertIn("+proposed fix", uploaded_artifacts[2][2].decode())
+        self.assertEqual(0, result["run"]["jira_uploaded_revision"])
+        self.assertEqual(2, result["run"]["jira_upload_format_version"])
+        self.assertEqual("12345", result["comment_id"])
+        comment_body = self.jira.add_comment.call_args.args[1]
+        comment_json = json.dumps(comment_body)
+        for filename in result["uploaded_files"]:
+            self.assertIn(filename, comment_json)
+        self.assertIn("https://example.atlassian.net/rest/api/3/attachment/content/103", comment_json)
+
+        with self.assertRaises(AppError):
+            self.runner.upload_accepted_artifacts(self.run["id"])
+        self.jira.upload_attachments.assert_called_once()
+        self.jira.add_comment.assert_called_once()
 
     def test_approval_downloads_and_attaches_all_requested_files(self):
         run = self.store.create_run(
