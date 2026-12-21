@@ -1,6 +1,13 @@
 "use strict";
 
-const state = { issues: [], runs: [], selectedRunId: null, activeView: "issues", jql: null };
+const state = {
+  issues: [],
+  runs: [],
+  selectedRunId: null,
+  activeView: "issues",
+  jql: null,
+  attachmentChoices: new Map(),
+};
 const issueRows = document.querySelector("#issue-rows");
 const notice = document.querySelector("#notice");
 const jiraUrlForm = document.querySelector("#jira-url-form");
@@ -96,18 +103,66 @@ function renderIssues() {
     copilot.value = "github-copilot";
     copilot.textContent = "GitHub Copilot CLI";
     select.append(copilot);
+    const attachmentChoice = element("fieldset", "attachment-choice");
+    attachmentChoice.append(
+      element("legend", "", "Share Jira attachments with Copilot?"),
+    );
+    const attachmentChoiceKey = text(issue.key);
+    const attachmentGroup = `attachments-${attachmentChoiceKey}`;
+    const noLabel = element("label", "attachment-option");
+    const noRadio = document.createElement("input");
+    noRadio.type = "radio";
+    noRadio.name = attachmentGroup;
+    noRadio.value = "no";
+    noLabel.append(noRadio, document.createTextNode("No"));
+    const yesLabel = element("label", "attachment-option");
+    const yesRadio = document.createElement("input");
+    yesRadio.type = "radio";
+    yesRadio.name = attachmentGroup;
+    yesRadio.value = "yes";
+    yesLabel.append(yesRadio, document.createTextNode("Yes"));
     const assign = element("button", "assign", "Assign");
     assign.type = "button";
     assign.disabled = Boolean(issue.run && ["awaiting_approval", "running"].includes(issue.run.status));
+    const includeAttachments = assign.disabled
+      ? Boolean(issue.run.include_attachments)
+      : state.attachmentChoices.get(attachmentChoiceKey) ?? false;
+    state.attachmentChoices.set(attachmentChoiceKey, includeAttachments);
+    noRadio.checked = !includeAttachments;
+    yesRadio.checked = includeAttachments;
+    noRadio.addEventListener("change", () => {
+      if (noRadio.checked) state.attachmentChoices.set(attachmentChoiceKey, false);
+    });
+    yesRadio.addEventListener("change", () => {
+      if (yesRadio.checked) state.attachmentChoices.set(attachmentChoiceKey, true);
+    });
+    attachmentChoice.append(
+      noLabel,
+      yesLabel,
+      element("small", "attachment-help", "All ticket files are shared after approval; file limits apply."),
+    );
+    if (assign.disabled) {
+      noRadio.disabled = true;
+      yesRadio.disabled = true;
+    }
     assign.addEventListener("click", async () => {
       assign.disabled = true;
       try {
         const result = await api("/api/runs", {
           method: "POST",
-          body: JSON.stringify({ issueKey: issue.key, summary: issue.summary, agent: select.value }),
+          body: JSON.stringify({
+            issueKey: issue.key,
+            summary: issue.summary,
+            agent: select.value,
+            includeAttachments: yesRadio.checked,
+          }),
         });
         state.selectedRunId = result.run.id;
-        setNotice(`${issue.key} assigned. Review the run, then approve it before the agent starts.`);
+        setNotice(
+          `${issue.key} assigned. ${
+            yesRadio.checked ? "Attachments will be shared." : "Attachments will not be shared."
+          } Review the run, then approve it before the agent starts.`,
+        );
         await refresh();
         showView("runs");
       } catch (error) {
@@ -115,7 +170,7 @@ function renderIssues() {
         assign.disabled = false;
       }
     });
-    controls.append(select, assign);
+    controls.append(attachmentChoice, select, assign);
     actionCell.append(controls);
     row.append(keyCell, summaryCell, statusCell, assigneeCell, runCell, actionCell);
     issueRows.append(row);
@@ -444,6 +499,7 @@ async function saveJiraBaseUrl(event) {
     jiraUrlSubmit.textContent = "Saved";
     state.jql = null;
     state.issues = [];
+    state.attachmentChoices.clear();
     issueQueryVersion += 1;
     jqlSubmit.disabled = false;
     renderIssues();

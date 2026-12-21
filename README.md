@@ -13,6 +13,14 @@ tabs.
   if it exceeds that limit.
 - GitHub Copilot CLI adapter. Claude Code is not wired up yet.
 - Assigning an issue only queues it. **Approve & start** is a separate action.
+- Each issue has a **Share Jira attachments with Copilot? Yes / No** choice;
+  **No** is selected by default. When **Yes** is selected, all ticket
+  attachments are downloaded after approval and provided as read-only inputs
+  outside the issue worktree. Images and PDFs are attached directly to the
+  prompt; other files are available through the added input directory. No
+  content screening is applied. Runs are limited to 100 attachments, 50 MiB
+  per file, and 200 MiB total; exceeding a limit prevents the run from starting.
+  Temporary copies are removed when the agent process finishes.
 - Approved runs use a separate worktree and a unique branch named
   `fix/<ISSUE-KEY>-agent-<RUN-ID-SHORT>`.
 - Starting a fresh issue run archives the latest failed attempt's branch as

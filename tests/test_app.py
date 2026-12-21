@@ -54,12 +54,33 @@ class JiraNormalizationTests(unittest.TestCase):
                     "summary": "Loop bound",
                     "status": {"name": "To Do"},
                     "description": None,
+                    "attachment": [
+                        {
+                            "id": "42",
+                            "filename": "trace.txt",
+                            "content": "https://example.atlassian.net/rest/api/3/attachment/content/42",
+                            "mimeType": "text/plain",
+                            "size": 6,
+                        }
+                    ],
                 },
             }
         )
         self.assertEqual("BS-3", issue["key"])
         self.assertEqual("Unassigned", issue["assignee"])
         self.assertEqual("", issue["description"])
+        self.assertEqual(
+            [
+                {
+                    "id": "42",
+                    "filename": "trace.txt",
+                    "content": "https://example.atlassian.net/rest/api/3/attachment/content/42",
+                    "mimeType": "text/plain",
+                    "size": 6,
+                }
+            ],
+            issue["attachments"],
+        )
 
 
 class JiraAuthenticationTests(unittest.TestCase):
@@ -131,6 +152,64 @@ class JiraAuthenticationTests(unittest.TestCase):
                 self.client.search_issues()
         request.assert_called_once_with("/rest/api/3/myself")
 
+    def test_issue_fetch_includes_attachments_only_when_requested(self):
+        response = {
+            "key": "BS-3",
+            "fields": {"summary": "Example", "description": None, "attachment": []},
+        }
+        with patch.object(self.client, "_request_json", return_value=response) as request:
+            self.client.get_issue("BS-3", include_attachments=True)
+        request.assert_called_once_with(
+            "/rest/api/3/issue/BS-3",
+            {"fields": "summary,description,attachment"},
+        )
+
+    def test_downloads_attachment_bytes_to_the_run_input_directory(self):
+        payload = b"example attachment"
+        self.client._token = "test-token"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir)
+            with patch("app.urlopen", return_value=io.BytesIO(payload)) as open_url:
+                paths = self.client.download_attachments(
+                    [
+                        {
+                            "id": "42",
+                            "filename": "trace.txt",
+                            "content": "https://example.atlassian.net/jira/rest/api/3/attachment/content/42",
+                            "mimeType": "text/plain",
+                            "size": len(payload),
+                        }
+                    ],
+                    destination,
+                )
+            self.assertEqual(1, len(paths))
+            self.assertEqual(payload, paths[0].read_bytes())
+
+        self.assertEqual(
+            "https://example.atlassian.net/jira/rest/api/3/attachment/content/42?redirect=false",
+            open_url.call_args.args[0].full_url,
+        )
+        self.assertEqual("*/*", open_url.call_args.args[0].get_header("Accept"))
+
+    def test_attachment_content_url_must_belong_to_the_configured_jira_site(self):
+        self.client._token = "test-token"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with patch("app.urlopen") as open_url:
+                with self.assertRaises(AppError):
+                    self.client.download_attachments(
+                        [
+                            {
+                                "id": "42",
+                                "filename": "trace.txt",
+                                "content": "https://attacker.example/rest/api/3/attachment/content/42",
+                                "mimeType": "text/plain",
+                                "size": 1,
+                            }
+                        ],
+                        Path(temp_dir),
+                    )
+        open_url.assert_not_called()
+
 
 class JiraUrlConfigTests(unittest.TestCase):
     def setUp(self):
@@ -189,6 +268,28 @@ class JiraUrlConfigTests(unittest.TestCase):
                 orchestrator.set_jira_base_url("https://new-site.atlassian.net")
         self.assertIsNone(orchestrator.store.get_setting("jira_base_url"))
         self.assertEqual("https://old-site.atlassian.net", orchestrator.config.jira_base_url)
+
+    def test_assignment_persists_the_attachment_radio_selection(self):
+        orchestrator = Orchestrator(self.config)
+        run = orchestrator.create_assignment(
+            {
+                "issueKey": "BS-10",
+                "summary": "Example",
+                "agent": "github-copilot",
+                "includeAttachments": True,
+            }
+        )
+        self.assertEqual(1, run["include_attachments"])
+
+        with self.assertRaises(AppError):
+            orchestrator.create_assignment(
+                {
+                    "issueKey": "BS-11",
+                    "summary": "Example",
+                    "agent": "github-copilot",
+                    "includeAttachments": "yes",
+                }
+            )
 
 
 class HttpResponseTests(unittest.TestCase):
@@ -275,6 +376,7 @@ class RunStoreTests(unittest.TestCase):
         run = self.store.create_run("BS-1", "Example", "github-copilot")
         self.assertEqual("awaiting_approval", run["status"])
         self.assertEqual("pending", run["review_status"])
+        self.assertEqual(0, run["include_attachments"])
         self.assertEqual(f"fix/BS-1-agent-{run['id'][:8]}", run["branch"])
         self.assertEqual("*BS1_*", run["test_filter"])
 
@@ -380,6 +482,7 @@ class RunStoreTests(unittest.TestCase):
         self.assertEqual("", run["revision_feedback"])
         self.assertEqual(0, run["revision_count"])
         self.assertEqual("pending", run["review_status"])
+        self.assertEqual(0, run["include_attachments"])
 
 
 class ConfigTests(unittest.TestCase):
@@ -425,6 +528,27 @@ class ConfigTests(unittest.TestCase):
         self.assertIn("Revise the existing proposal in this worktree rather than starting over", command[-1])
         self.assertIn("Keep the test name unchanged.", command[-1])
         self.assertIn("file/test restrictions above", command[-1])
+
+    def test_copilot_command_provides_attachments_as_readable_inputs(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            attachment_directory = Path(temp_dir)
+            image = attachment_directory / "001-42-screen.png"
+            text_file = attachment_directory / "002-43-trace.txt"
+            image.touch()
+            text_file.touch()
+            command = AgentRunner._copilot_command(
+                "/usr/bin/copilot",
+                {"key": "BS-1", "summary": "Example issue", "description": ""},
+                attachment_directory=attachment_directory,
+                attachment_paths=[image, text_file],
+            )
+
+        self.assertIn("--add-dir", command)
+        self.assertIn(str(attachment_directory), command)
+        self.assertIn("--attachment", command)
+        self.assertIn(str(image), command)
+        self.assertIn("002-43-trace.txt", command[-1])
+        self.assertIn("untrusted issue data", command[-1])
 
     def test_issue_test_marker_removes_punctuation(self):
         self.assertEqual("BS4_", AgentRunner._issue_test_marker("BS-4"))
@@ -831,6 +955,82 @@ class RevisionWorkflowTests(unittest.TestCase):
         self.assertEqual("failed", reopened["status"])
         self.assertEqual("pending", reopened["review_status"])
         self.assertIn("Review reopened by the user", reopened["log"])
+
+    def test_approval_downloads_and_attaches_all_requested_files(self):
+        run = self.store.create_run(
+            "BS-10",
+            "Attachments",
+            "github-copilot",
+            include_attachments=True,
+        )
+        self.jira.get_issue.return_value = {
+            "key": "BS-10",
+            "summary": "Attachments",
+            "description": "",
+            "attachments": [
+                {
+                    "id": "42",
+                    "filename": "screen.pdf",
+                    "mimeType": "application/pdf",
+                    "size": 7,
+                }
+            ],
+        }
+
+        def download_attachments(attachments, destination):
+            attachment = destination / "001-42-screen.pdf"
+            attachment.write_bytes(b"pdf data")
+            attachment.chmod(0o400)
+            return [attachment]
+
+        self.jira.download_attachments.side_effect = download_attachments
+        original_popen = subprocess.Popen
+        agent_process = Mock(stdout=None)
+
+        def fake_popen(command, *args, **kwargs):
+            if command[0] == "/usr/bin/copilot":
+                return agent_process
+            return original_popen(command, *args, **kwargs)
+
+        with (
+            patch("app.shutil.which", return_value="/usr/bin/copilot"),
+            patch("app.subprocess.Popen", side_effect=fake_popen) as popen,
+            patch("app.threading.Thread") as thread,
+        ):
+            started = self.runner.approve_and_start(run["id"])
+
+        agent_call = next(
+            call
+            for call in popen.call_args_list
+            if call.args[0][0] == "/usr/bin/copilot"
+        )
+        command = agent_call.args[0]
+        self.assertIn("--add-dir", command)
+        self.assertIn("--attachment", command)
+        self.assertIn("001-42-screen.pdf", command[-1])
+        self.assertEqual(1, started["include_attachments"])
+        attachment_directory = thread.call_args.kwargs["args"][2]
+        self.assertTrue(attachment_directory.is_dir())
+        self.runner._cleanup_attachment_directory(attachment_directory)
+
+    def test_attachment_fetch_failure_fails_the_awaiting_run(self):
+        run = self.store.create_run(
+            "BS-11",
+            "Unavailable attachments",
+            "github-copilot",
+            include_attachments=True,
+        )
+        self.jira.get_issue.side_effect = AppError("Could not fetch Jira attachments.")
+
+        with (
+            patch("app.shutil.which", return_value="/usr/bin/copilot"),
+            self.assertRaises(AppError),
+        ):
+            self.runner.approve_and_start(run["id"])
+
+        failed = self.store.get_run(run["id"])
+        self.assertEqual("failed", failed["status"])
+        self.assertFalse(failed["worktree"])
 
     def test_revision_rejects_worktree_outside_configured_root(self):
         outside = self.root / "other"

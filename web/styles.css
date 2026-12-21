@@ -72,8 +72,12 @@ tr:last-child td { border-bottom: 0; }
 .run-state.completed { background: #dcfff1; color: #216e4e; }
 .run-state.failed { background: #ffebe6; color: #ae2e24; }
 .run-state.awaiting_approval { background: #fff7d6; color: #7f5f01; }
-.assign-cell { display: flex; gap: .4rem; align-items: center; }
+.assign-cell { display: grid; justify-items: start; gap: .45rem; }
 .assign-cell select { max-width: 150px; padding: .42rem; border: 1px solid #b3b9c4; border-radius: 4px; background: #fff; }
+.attachment-choice { display: flex; flex-wrap: wrap; gap: .6rem; margin: 0; padding: .35rem .5rem; border: 1px solid #dfe1e6; border-radius: 4px; }
+.attachment-choice legend { padding: 0 .2rem; color: #44546f; font-size: .73rem; font-weight: 700; }
+.attachment-option { display: inline-flex; align-items: center; gap: .25rem; font-size: .8rem; }
+.attachment-help { flex-basis: 100%; color: #626f86; font-size: .72rem; }
 .empty { padding: 1.4rem; color: #626f86; text-align: center; }
 
 .run-layout { display: grid; grid-template-columns: minmax(180px, 250px) minmax(0, 1fr); gap: 1rem; min-height: 340px; }
