@@ -1,54 +1,119 @@
 <!doctype html>
+<!--
+@file      index.html
+@brief     Defines the LoopRunner dashboard structure and accessible controls.
+@author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+@date      2026-12-21
+@version   1.0.0
+
+@details   Contains project configuration, Jira issue tracking, and agent run
+           views, with client behavior loaded from app.js.
+
+@copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+@license   GPL3
+-->
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Project Dev Orchestrator</title>
+  <title>LoopRunner (Highlights the closed-loop workflow)</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header class="topbar">
     <div>
-      <p class="eyebrow">LOCAL DEVELOPMENT TOOL</p>
-      <h1>Project Dev Orchestrator</h1>
+      <h1>LoopRunner <span class="product-tagline">(Highlights the closed-loop workflow)</span></h1>
     </div>
     <div id="connection" class="connection" role="status">Connecting…</div>
   </header>
   <main>
     <nav class="tabs" aria-label="Dashboard sections">
-      <button class="tab active" data-view="issues" aria-current="page">Jira issues</button>
+      <button class="tab active" data-view="project" aria-current="page">Project configuration</button>
+      <button class="tab" data-view="issues">Issue tracking</button>
       <button class="tab" data-view="runs">Agent runs <span id="run-count" class="count">0</span></button>
     </nav>
-    <section id="issues-view" class="view">
+    <section id="project-view" class="view">
       <div class="section-heading">
         <div>
-          <h2>Issues</h2>
-          <p>Assign a Jira bug to the local GitHub Copilot CLI.</p>
+          <h2>Project configuration</h2>
+          <p>Choose the repository agents use and connect the Jira site for this project.</p>
         </div>
       </div>
-      <form id="jira-url-form" class="jira-url-form">
-        <div class="jira-url-field">
-          <label for="jira-base-url">Jira site URL</label>
-          <input id="jira-base-url" name="baseUrl" type="url" maxlength="255"
-            placeholder="https://your-site.atlassian.net" aria-describedby="jira-url-help" required>
-          <p id="jira-url-help" class="subtle">
-            Use the site root without <code>/jira/</code>. The URL is saved locally and used after restart.
-          </p>
+      <div class="setup-grid" aria-label="Workspace setup">
+        <section class="setup-card" aria-labelledby="repo-title">
+          <div class="card-heading">
+            <span class="step-number" aria-hidden="true">01</span>
+            <div>
+              <h3 id="repo-title">Source repository</h3>
+              <p>Choose the local Git checkout for new agent runs.</p>
+            </div>
+          </div>
+          <form id="repo-form" class="setup-form">
+            <label for="source-repo-path">Local repository path</label>
+            <div class="setup-control">
+              <input id="source-repo-path" name="path" type="text" maxlength="4096"
+                autocomplete="off" spellcheck="false" placeholder="/home/you/projects/my-repository"
+                aria-describedby="source-repo-help" required>
+              <button id="repo-submit" class="primary" type="submit">Verify &amp; Save</button>
+            </div>
+            <p id="source-repo-help" class="subtle">
+              Use an absolute path to a Git checkout. Agents work in isolated worktrees; the selected checkout is not directly edited.
+            </p>
+            <p id="repo-status" class="form-status" role="status" aria-live="polite"></p>
+          </form>
+        </section>
+        <section class="setup-card" aria-labelledby="jira-title">
+          <div class="card-heading">
+            <span class="step-number" aria-hidden="true">02</span>
+            <div>
+              <h3 id="jira-title">Jira connection</h3>
+              <p>Connect the Jira site used to search and update issues.</p>
+            </div>
+          </div>
+          <form id="jira-url-form" class="setup-form">
+            <label for="jira-base-url">Jira site URL</label>
+            <div class="setup-control">
+              <input id="jira-base-url" name="baseUrl" type="url" maxlength="255"
+                placeholder="https://your-site.atlassian.net" aria-describedby="jira-url-help" required>
+              <button id="jira-url-submit" class="secondary" type="submit">Connect &amp; Save</button>
+            </div>
+            <p id="jira-url-help" class="subtle">
+              Use the site root without <code>/jira/</code>. Saved locally for future launches.
+            </p>
+            <p id="jira-url-status" class="form-status" role="status" aria-live="polite"></p>
+          </form>
+        </section>
+      </div>
+    </section>
+    <section id="issues-view" class="view" hidden>
+      <div class="section-heading">
+        <div>
+          <h2>Issue tracking</h2>
+          <p>Find Jira issues, assign them to Copilot, and follow their progress.</p>
         </div>
-        <button id="jira-url-submit" class="secondary" type="submit">Connect and Save</button>
-        <p id="jira-url-status" class="jql-status" role="status" aria-live="polite"></p>
-      </form>
-      <form id="jql-form" class="jql-form">
-        <div class="jql-field">
-          <label for="jql-query">JQL query</label>
-          <textarea id="jql-query" name="jql" rows="3" maxlength="4096"
-            aria-describedby="jql-help" required></textarea>
-          <p id="jql-help" class="subtle">Enter a Jira Query Language expression to filter the issue list.</p>
+      </div>
+      <section class="search-panel" aria-labelledby="search-title">
+        <div class="card-heading">
+          <span class="step-number" aria-hidden="true">03</span>
+          <div>
+            <h3 id="search-title">Find Jira issues</h3>
+            <p>Filter the queue with a Jira Query Language expression.</p>
+          </div>
         </div>
-        <button id="jql-submit" class="secondary" type="submit">Execute JQL Query</button>
-        <p id="jql-status" class="jql-status" role="status" aria-live="polite"></p>
-      </form>
+        <form id="jql-form" class="jql-form">
+          <div class="jql-field">
+            <label for="jql-query">JQL query</label>
+            <textarea id="jql-query" name="jql" rows="3" maxlength="4096"
+              aria-describedby="jql-help" required></textarea>
+            <p id="jql-help" class="subtle">Example: <code>project = "BS" ORDER BY created DESC</code></p>
+          </div>
+          <div class="search-actions">
+            <button id="jql-submit" class="primary" type="submit">Search issues</button>
+            <p id="jql-status" class="form-status" role="status" aria-live="polite"></p>
+          </div>
+        </form>
+      </section>
       <div id="notice" class="notice" role="status" hidden></div>
       <div class="table-wrap">
         <table>

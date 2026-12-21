@@ -1,3 +1,15 @@
+# @file      .gitignore
+# @brief     Excludes local configuration, generated files, and runtime state.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-21
+# @version   1.0.0
+#
+# @details   Prevents local secrets, Python caches, coverage output, databases,
+#            and worktrees from being added to version control.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
+
 .env
 __pycache__/
 *.py[cod]

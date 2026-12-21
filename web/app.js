@@ -1,3 +1,17 @@
+/**
+ * @file      app.js
+ * @brief     Implements LoopRunner dashboard navigation and interactions.
+ * @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+ * @date      2026-12-21
+ * @version   1.0.0
+ *
+ * @details   Handles project configuration, Jira issue tracking, and the
+ *            approval-gated agent run review interface.
+ *
+ * @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+ * @license   GPL3
+ */
+
 "use strict";
 
 const JIRA_ARTIFACT_FORMAT_VERSION = 2;
@@ -5,9 +19,11 @@ const state = {
   issues: [],
   runs: [],
   selectedRunId: null,
-  activeView: "issues",
+  activeView: "project",
   jql: null,
   attachmentChoices: new Map(),
+  jenkinsConfigured: false,
+  repoConfigured: false,
 };
 const issueRows = document.querySelector("#issue-rows");
 const notice = document.querySelector("#notice");
@@ -19,12 +35,17 @@ const jqlForm = document.querySelector("#jql-form");
 const jqlInput = document.querySelector("#jql-query");
 const jqlSubmit = document.querySelector("#jql-submit");
 const jqlStatus = document.querySelector("#jql-status");
+const repoForm = document.querySelector("#repo-form");
+const repoPathInput = document.querySelector("#source-repo-path");
+const repoSubmit = document.querySelector("#repo-submit");
+const repoStatus = document.querySelector("#repo-status");
 const runTabs = document.querySelector("#run-tabs");
 const runDetail = document.querySelector("#run-detail");
 let runDetailRequest = 0;
 let pendingRunDetail = null;
 let issueQueryVersion = 0;
 let jiraUrlSaved = false;
+let repoSettingsLoaded = false;
 
 function text(value) {
   return typeof value === "string" ? value : "";
@@ -64,6 +85,7 @@ function showView(name) {
     if (active) tab.setAttribute("aria-current", "page");
     else tab.removeAttribute("aria-current");
   });
+  document.querySelector("#project-view").hidden = name !== "project";
   document.querySelector("#issues-view").hidden = name !== "issues";
   document.querySelector("#runs-view").hidden = name !== "runs";
 }
@@ -213,7 +235,10 @@ function renderRuns() {
   if (runDetail.dataset.runId !== selected.id) {
     renderRunDetail(selected);
     loadRunDetail(selected.id, selected.updated_at);
-  } else if (runDetail.dataset.updatedAt !== selected.updated_at) {
+  } else if (
+    runDetail.dataset.updatedAt !== selected.updated_at
+    || ["queued", "running"].includes(selected.jenkins_status)
+  ) {
     loadRunDetail(selected.id, selected.updated_at);
   }
 }
@@ -274,7 +299,7 @@ function renderRunDetail(run) {
   const meta = element(
     "p",
     "run-meta",
-    `${text(run.agent)} · branch ${text(run.branch)}${run.worktree ? ` · ${text(run.worktree)}` : ""}`,
+    `${text(run.agent)}${run.source_repo_path ? ` · repo ${text(run.source_repo_path)}` : ""} · branch ${text(run.branch)}${run.worktree ? ` · ${text(run.worktree)}` : ""}`,
   );
   const review = element("section", "change-review");
   review.append(element("h4", "", "Agent changes"));
@@ -328,6 +353,124 @@ function renderRunDetail(run) {
 
     if (run.review_status === "accepted") {
       decisionStatus.textContent = "Fix accepted. Agent and test results remain unchanged.";
+      const currentRevisionPublished =
+        Number(run.github_published_revision) === Number(run.revision_count)
+        && Boolean(run.github_pr_url);
+      if (run.github_pr_url) {
+        const pullRequest = element("a", "secondary", "Open GitHub pull request");
+        pullRequest.href = run.github_pr_url;
+        pullRequest.target = "_blank";
+        pullRequest.rel = "noopener noreferrer";
+        reviewActions.append(pullRequest);
+      }
+      const publish = element(
+        "button",
+        "secondary",
+        currentRevisionPublished
+          ? "GitHub PR updated"
+          : run.github_pr_url
+            ? "Publish updated fix to GitHub PR"
+            : "Publish accepted fix to GitHub",
+      );
+      publish.type = "button";
+      publish.disabled = currentRevisionPublished || run.status !== "completed";
+      if (run.status !== "completed") {
+        publish.title = "Focused verification must pass before publishing.";
+      }
+      if (!currentRevisionPublished) {
+        publish.addEventListener("click", async () => {
+          if (!window.confirm(
+            `Publish accepted ${run.issue_key} from branch ${run.branch}? This will commit and push the reviewed files, then create or update a GitHub pull request.`,
+          )) return;
+          publish.disabled = true;
+          publish.textContent = "Publishing…";
+          try {
+            const result = await api(`/api/runs/${encodeURIComponent(run.id)}/publish`, {
+              method: "POST",
+            });
+            await refresh();
+            setNotice(
+              `Published ${run.issue_key} at ${result.run.github_commit_sha.slice(0, 12)} and created or updated its GitHub pull request.`,
+            );
+          } catch (error) {
+            setNotice(error.message);
+            publish.disabled = false;
+            publish.textContent = run.github_pr_url
+              ? "Publish updated fix to GitHub PR"
+              : "Publish accepted fix to GitHub";
+          }
+        });
+      }
+      reviewActions.append(publish);
+      if (run.jenkins_status && run.jenkins_status !== "not_started") {
+        const resultText = run.jenkins_result ? ` (${text(run.jenkins_result)})` : "";
+        const actualCommit = run.jenkins_actual_commit_sha
+          ? ` · built ${text(run.jenkins_actual_commit_sha).slice(0, 12)}`
+          : "";
+        reviewActions.append(
+          element(
+            "p",
+            "subtle",
+            `Jenkins: ${text(run.jenkins_status)}${resultText} · expected ${text(run.jenkins_commit_sha).slice(0, 12)}${actualCommit}`,
+          ),
+        );
+        if (run.jenkins_build_url) {
+          const buildLink = element("a", "secondary", "Open Jenkins build");
+          buildLink.href = run.jenkins_build_url;
+          buildLink.target = "_blank";
+          buildLink.rel = "noopener noreferrer";
+          reviewActions.append(buildLink);
+        }
+      }
+      const jenkins = element(
+        "button",
+        "secondary",
+        ["queued", "running"].includes(run.jenkins_status)
+          ? "Jenkins build in progress"
+          : run.jenkins_status === "completed" || run.jenkins_status === "failed"
+            ? "Run Jenkins again"
+            : "Trigger Jenkins build",
+      );
+      jenkins.type = "button";
+      jenkins.disabled =
+        !currentRevisionPublished
+        || !state.jenkinsConfigured
+        || ["queued", "running"].includes(run.jenkins_status);
+      jenkins.title = state.jenkinsConfigured
+        ? "Run the configured Jenkins multibranch job for this published branch."
+        : "Configure JENKINS_URL, JENKINS_MULTIBRANCH_JOB_PATH, and JENKINS_USERNAME to enable Jenkins.";
+      if (!jenkins.disabled) {
+        jenkins.addEventListener("click", async () => {
+          if (!window.confirm(
+            `Trigger the configured Jenkins job for ${run.issue_key} at commit ${text(run.github_commit_sha).slice(0, 12)}?`,
+          )) return;
+          jenkins.disabled = true;
+          jenkins.textContent = "Queueing Jenkins build…";
+          try {
+            const result = await api(`/api/runs/${encodeURIComponent(run.id)}/jenkins`, {
+              method: "POST",
+            });
+            await refresh();
+            setNotice(
+              `Jenkins build queued for commit ${result.run.jenkins_commit_sha.slice(0, 12)}.`,
+            );
+          } catch (error) {
+            setNotice(error.message);
+            jenkins.disabled = false;
+            jenkins.textContent = "Trigger Jenkins build";
+          }
+        });
+      }
+      reviewActions.append(jenkins);
+      if (!state.jenkinsConfigured) {
+        reviewActions.append(
+          element(
+            "p",
+            "subtle",
+            "Jenkins is not configured. Set its URL, multibranch job path, username, and keyring API token.",
+          ),
+        );
+      }
       const alreadyUploaded =
         Number(run.jira_uploaded_revision) === Number(run.revision_count)
         && Number(run.jira_upload_format_version) >= JIRA_ARTIFACT_FORMAT_VERSION;
@@ -489,8 +632,21 @@ async function refresh() {
     connection.textContent = health.jiraConfigured ? "Jira connected" : "Jira needs configuration";
     connection.classList.toggle("ok", health.jiraConfigured);
     connection.classList.toggle("error", !health.jiraConfigured);
+    state.jenkinsConfigured = Boolean(health.jenkinsConfigured);
+    state.repoConfigured = Boolean(health.repoConfigured);
     if (document.activeElement !== jiraUrlInput) {
       jiraUrlInput.value = health.jiraBaseUrl;
+    }
+    if (!repoSettingsLoaded && document.activeElement !== repoPathInput) {
+      repoPathInput.value = text(health.sourceRepoPath);
+      repoSettingsLoaded = true;
+      if (state.repoConfigured) {
+        repoStatus.textContent = "A local repository is configured for new runs.";
+        repoStatus.classList.add("success");
+      } else if (health.sourceRepoPath) {
+        repoStatus.textContent = "The saved path is unavailable. Verify another Git checkout.";
+        repoStatus.classList.add("error");
+      }
     }
     state.runs = runResult.runs;
     const latestRuns = new Map();
@@ -551,6 +707,30 @@ async function saveJiraBaseUrl(event) {
   }
 }
 
+async function saveSourceRepoPath(event) {
+  event.preventDefault();
+  repoSubmit.disabled = true;
+  repoStatus.classList.remove("success", "error");
+  repoStatus.textContent = "Verifying the local Git repository…";
+  try {
+    const result = await api("/api/config/repository", {
+      method: "POST",
+      body: JSON.stringify({ path: repoPathInput.value.trim() }),
+    });
+    repoPathInput.value = result.sourceRepoPath;
+    repoSubmit.textContent = "Saved";
+    repoStatus.textContent =
+      "Repository verified and saved. Existing runs remain bound to their original repository.";
+    repoStatus.classList.add("success");
+    state.repoConfigured = true;
+  } catch (error) {
+    repoStatus.textContent = error.message;
+    repoStatus.classList.add("error");
+  } finally {
+    repoSubmit.disabled = false;
+  }
+}
+
 async function executeJql(event) {
   event.preventDefault();
   const jql = jqlInput.value.trim();
@@ -590,6 +770,13 @@ async function loadRunsOnly() {
 
 document.querySelectorAll(".tab").forEach((tab) => {
   tab.addEventListener("click", () => showView(tab.dataset.view));
+});
+repoForm.addEventListener("submit", saveSourceRepoPath);
+repoPathInput.addEventListener("input", () => {
+  repoSettingsLoaded = true;
+  repoSubmit.textContent = "Verify & Save";
+  repoStatus.textContent = "";
+  repoStatus.classList.remove("success", "error");
 });
 jiraUrlForm.addEventListener("submit", saveJiraBaseUrl);
 jqlForm.addEventListener("submit", executeJql);

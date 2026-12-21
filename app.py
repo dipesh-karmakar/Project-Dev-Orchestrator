@@ -1,4 +1,17 @@
 #!/usr/bin/env python3
+#
+# @file      app.py
+# @brief     Runs the local Jira-to-agent orchestration dashboard.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-21
+# @version   1.0.0
+#
+# @details   Provides the local HTTP API, Jira and Jenkins clients, isolated Git
+#            worktree management, and gated Copilot run lifecycle.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
+
 """Local Jira-to-agent issue dashboard."""
 
 from __future__ import annotations
@@ -14,6 +27,7 @@ import sqlite3
 import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import closing
 from dataclasses import dataclass, replace
@@ -22,7 +36,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlencode, urlparse
+from urllib.parse import quote, urlencode, urljoin, urlparse
 from urllib.request import Request, urlopen
 
 
@@ -82,6 +96,72 @@ def normalize_jira_base_url(value: str) -> str:
     return f"https://{hostname.lower()}"
 
 
+def normalize_jenkins_base_url(value: str) -> str:
+    if not isinstance(value, str):
+        raise AppError("JENKINS_URL must be text.")
+    base_url = value.strip().rstrip("/")
+    try:
+        parsed_url = urlparse(base_url)
+        hostname = parsed_url.hostname
+        port = parsed_url.port
+    except ValueError as exc:
+        raise AppError("JENKINS_URL must be a valid HTTPS URL.") from exc
+    local_http = (
+        parsed_url.scheme == "http"
+        and hostname in {"localhost", "127.0.0.1", "::1"}
+    )
+    if (
+        parsed_url.scheme != "https"
+        and not local_http
+        or not hostname
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+        or parsed_url.query
+        or parsed_url.fragment
+        or port is not None and not 1 <= port <= 65535
+    ):
+        raise AppError("JENKINS_URL must be a valid HTTPS URL (HTTP is allowed only on localhost).")
+    return f"{parsed_url.scheme}://{parsed_url.netloc.lower()}{parsed_url.path.rstrip('/')}"
+
+
+def normalize_source_repo_path(value: str) -> Path:
+    if not isinstance(value, str) or not value.strip():
+        raise AppError("A local Git repository path is required.")
+    if len(value) > 4096:
+        raise AppError("The local Git repository path is too long.")
+    if "\0" in value:
+        raise AppError("The local Git repository path contains an invalid character.")
+    try:
+        path = Path(value.strip()).expanduser()
+    except (RuntimeError, ValueError) as exc:
+        raise AppError("Could not resolve the local Git repository path.") from exc
+    if not path.is_absolute():
+        raise AppError("Use an absolute path to the local Git repository.")
+    try:
+        resolved_path = path.resolve(strict=True)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise AppError("The local Git repository path does not exist.") from exc
+    if not resolved_path.is_dir():
+        raise AppError("The local Git repository path must be a directory.")
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"],
+            cwd=resolved_path,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except (
+        OSError,
+        ValueError,
+        subprocess.CalledProcessError,
+        subprocess.TimeoutExpired,
+    ) as exc:
+        raise AppError("The selected directory must be a valid Git repository.") from exc
+    return Path(result.stdout.strip()).resolve()
+
+
 def issue_test_marker(issue_key: str) -> str:
     if not ISSUE_KEY_RE.fullmatch(issue_key):
         raise AppError("Cannot create a focused test marker for an invalid Jira issue key.")
@@ -99,6 +179,9 @@ class Config:
     worktree_dir: Path
     host: str
     port: int
+    jenkins_url: str = ""
+    jenkins_multibranch_job_path: str = ""
+    jenkins_username: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -119,6 +202,9 @@ class Config:
             )
         ).expanduser()
         host = os.environ.get("ORCHESTRATOR_HOST", "127.0.0.1").strip()
+        jenkins_url = os.environ.get("JENKINS_URL", "").strip()
+        jenkins_job_path = os.environ.get("JENKINS_MULTIBRANCH_JOB_PATH", "").strip()
+        jenkins_username = os.environ.get("JENKINS_USERNAME", "").strip()
         try:
             port = int(os.environ.get("ORCHESTRATOR_PORT", "8765"))
         except ValueError as exc:
@@ -126,6 +212,24 @@ class Config:
 
         if base_url:
             base_url = normalize_jira_base_url(base_url)
+        if jenkins_url:
+            jenkins_url = normalize_jenkins_base_url(jenkins_url)
+        if jenkins_job_path:
+            path_segments = jenkins_job_path.strip("/").split("/")
+            if (
+                len(path_segments) < 2
+                or len(path_segments) % 2 != 0
+                or any(
+                    segment in {"", ".", ".."}
+                    or not re.fullmatch(r"[A-Za-z0-9._~ -]+", segment)
+                    for segment in path_segments
+                )
+                or any(path_segments[index] != "job" for index in range(0, len(path_segments), 2))
+            ):
+                raise AppError(
+                    "JENKINS_MULTIBRANCH_JOB_PATH must be a Jenkins job path such as "
+                    "'job/folder/job/project'."
+                )
         if project_key and not PROJECT_KEY_RE.fullmatch(project_key):
             raise AppError("JIRA_PROJECT_KEY must contain only uppercase letters and digits.")
         if host != "127.0.0.1":
@@ -148,6 +252,9 @@ class Config:
             worktree_dir=worktree_dir.resolve(),
             host=host,
             port=port,
+            jenkins_url=jenkins_url,
+            jenkins_multibranch_job_path=jenkins_job_path.strip("/"),
+            jenkins_username=jenkins_username,
         )
 
 
@@ -237,7 +344,7 @@ class JiraClient:
             headers={
                 "Accept": "application/json",
                 "Authorization": f"Basic {credentials}",
-                "User-Agent": "Project-Dev-Orchestrator/0.1",
+                "User-Agent": "LoopRunner/1.0.0",
             },
         )
         try:
@@ -317,7 +424,7 @@ class JiraClient:
                 "Accept": "application/json",
                 "Authorization": f"Basic {credentials}",
                 "Content-Type": f"multipart/form-data; boundary={boundary}",
-                "User-Agent": "Project-Dev-Orchestrator/0.1",
+                "User-Agent": "LoopRunner/1.0.0",
                 "X-Atlassian-Token": "no-check",
             },
             method="POST",
@@ -370,7 +477,7 @@ class JiraClient:
                 "Accept": "application/json",
                 "Authorization": f"Basic {credentials}",
                 "Content-Type": "application/json",
-                "User-Agent": "Project-Dev-Orchestrator/0.1",
+                "User-Agent": "LoopRunner/1.0.0",
             },
             method="POST",
         )
@@ -559,7 +666,7 @@ class JiraClient:
             headers={
                 "Accept": "*/*",
                 "Authorization": f"Basic {credentials}",
-                "User-Agent": "Project-Dev-Orchestrator/0.1",
+                "User-Agent": "LoopRunner/1.0.0",
             },
         )
         try:
@@ -634,6 +741,228 @@ class JiraClient:
         }
 
 
+class JenkinsClient:
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self._token: str | None = None
+        self._token_lock = threading.Lock()
+
+    @property
+    def configured(self) -> bool:
+        return bool(
+            self.config.jenkins_url
+            and self.config.jenkins_multibranch_job_path
+            and self.config.jenkins_username
+        )
+
+    def _get_token(self) -> str:
+        if self._token:
+            return self._token
+        with self._token_lock:
+            if self._token:
+                return self._token
+            if not self.config.jenkins_username:
+                raise AppError("Set JENKINS_USERNAME before connecting Jenkins.", 503)
+            secret_tool = shutil.which("secret-tool")
+            if secret_tool is None:
+                raise AppError(
+                    "The GNOME keyring helper 'secret-tool' is missing. Install "
+                    "libsecret-tools and store the Jenkins API token as described in README.md.",
+                    503,
+                )
+            try:
+                result = subprocess.run(
+                    [
+                        secret_tool,
+                        "lookup",
+                        "service",
+                        "project-dev-orchestrator-jenkins",
+                        "account",
+                        self.config.jenkins_username,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=10,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise AppError("Could not read the Jenkins token from the OS keyring.", 503) from exc
+            token = result.stdout.strip()
+            if result.returncode != 0 or not token:
+                raise AppError(
+                    "No Jenkins API token is stored in the OS keyring for JENKINS_USERNAME.",
+                    503,
+                )
+            self._token = token
+            return token
+
+    def _authorized_request(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        timeout: int = 20,
+    ) -> tuple[int, dict[str, str], bytes]:
+        token = self._get_token()
+        credential = base64.b64encode(
+            f"{self.config.jenkins_username}:{token}".encode("utf-8")
+        ).decode("ascii")
+        request = Request(
+            url,
+            data=b"" if method == "POST" else None,
+            method=method,
+            headers={
+                "Accept": "application/json",
+            },
+        )
+        request.add_unredirected_header("Authorization", f"Basic {credential}")
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                return response.status, dict(response.headers.items()), response.read()
+        except HTTPError as exc:
+            raise AppError(f"Jenkins returned HTTP {exc.code} for the requested operation.", 502) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise AppError(f"Could not connect to Jenkins: {exc.reason if isinstance(exc, URLError) else exc}", 502) from exc
+
+    def _job_url(self, branch: str) -> str:
+        base_url = self.config.jenkins_url.rstrip("/")
+        job_path = "/".join(
+            quote(segment, safe="") for segment in self.config.jenkins_multibranch_job_path.split("/")
+        )
+        return f"{base_url}/{job_path}/job/{quote(branch, safe='')}"
+
+    def _validate_server_url(self, url: str) -> str:
+        base_url = urlparse(self.config.jenkins_url)
+        candidate = urlparse(urljoin(f"{self.config.jenkins_url.rstrip('/')}/", url))
+        base_path = base_url.path.rstrip("/")
+        if (
+            candidate.scheme != base_url.scheme
+            or candidate.netloc != base_url.netloc
+            or candidate.username is not None
+            or candidate.password is not None
+            or candidate.query
+            or candidate.fragment
+            or not candidate.path.startswith(f"{base_path}/")
+        ):
+            raise AppError("Jenkins returned a queue or build URL outside the configured server.", 502)
+        return candidate.geturl()
+
+    def _get_json(self, url: str) -> dict[str, Any]:
+        _, _, body = self._authorized_request(url)
+        try:
+            result = json.loads(body)
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise AppError("Jenkins returned an invalid JSON response.", 502) from exc
+        if not isinstance(result, dict):
+            raise AppError("Jenkins returned a malformed JSON response.", 502)
+        return result
+
+    def trigger_branch_build(self, branch: str) -> str:
+        if not self.configured:
+            raise AppError(
+                "Configure JENKINS_URL, JENKINS_MULTIBRANCH_JOB_PATH, and JENKINS_USERNAME first.",
+                503,
+            )
+        job_url = self._job_url(branch)
+        self._get_json(f"{job_url}/api/json?tree=name,url")
+        _, headers, _ = self._authorized_request(f"{job_url}/build", method="POST")
+        location = next(
+            (value for key, value in headers.items() if key.lower() == "location"),
+            "",
+        )
+        if not location:
+            raise AppError("Jenkins accepted no queue location for the build request.", 502)
+        return self._validate_server_url(location)
+
+    @staticmethod
+    def _built_commit_sha(build: dict[str, Any]) -> str:
+        actions = build.get("actions", [])
+        if not isinstance(actions, list):
+            return ""
+        for action in actions:
+            if not isinstance(action, dict):
+                continue
+            for key in ("lastBuiltRevision", "revision"):
+                revision = action.get(key)
+                if not isinstance(revision, dict):
+                    continue
+                candidates = [revision.get("SHA1")]
+                branches = revision.get("branches", [])
+                if isinstance(branches, list):
+                    candidates.extend(
+                        branch.get("SHA1")
+                        for branch in branches
+                        if isinstance(branch, dict)
+                    )
+                for candidate in candidates:
+                    if isinstance(candidate, str) and re.fullmatch(r"[0-9a-fA-F]{40,64}", candidate):
+                        return candidate.lower()
+        return ""
+
+    def refresh_build(
+        self,
+        queue_url: str,
+        expected_commit_sha: str,
+        build_url: str = "",
+    ) -> dict[str, Any]:
+        build_tree = urlencode(
+            {
+                "tree": (
+                    "number,url,building,result,"
+                    "actions[lastBuiltRevision[SHA1,branches[SHA1]],revision[SHA1]]"
+                )
+            }
+        )
+        if build_url:
+            build = self._get_json(
+                f"{self._validate_server_url(build_url).rstrip('/')}/api/json?{build_tree}"
+            )
+        else:
+            queue = self._get_json(
+                f"{self._validate_server_url(queue_url).rstrip('/')}/api/json"
+            )
+            if queue.get("cancelled") is True:
+                return {"status": "cancelled", "result": "CANCELLED"}
+            executable = queue.get("executable")
+            if not isinstance(executable, dict):
+                return {"status": "queued", "result": ""}
+            raw_url = executable.get("url")
+            if not isinstance(raw_url, str) or not raw_url:
+                raise AppError("Jenkins returned a queue entry without a build URL.", 502)
+            build_url = self._validate_server_url(raw_url)
+            build = self._get_json(
+                f"{build_url.rstrip('/')}/api/json?{build_tree}"
+            )
+
+        raw_build_url = build.get("url", build_url)
+        if not isinstance(raw_build_url, str) or not raw_build_url:
+            raise AppError("Jenkins returned a build without a URL.", 502)
+        result = build.get("result")
+        actual_commit_sha = self._built_commit_sha(build)
+        if build.get("building") is True:
+            status = "running"
+        elif result == "SUCCESS":
+            if not actual_commit_sha:
+                status = "failed"
+                result = "COMMIT_UNVERIFIED"
+            elif actual_commit_sha != expected_commit_sha.lower():
+                status = "failed"
+                result = "COMMIT_MISMATCH"
+            else:
+                status = "completed"
+        elif result in {"FAILURE", "ABORTED", "UNSTABLE", "NOT_BUILT"}:
+            status = "failed"
+        else:
+            raise AppError("Jenkins returned an unknown build state.", 502)
+        return {
+            "status": status,
+            "result": str(result or ""),
+            "build_url": self._validate_server_url(raw_build_url),
+            "build_number": build.get("number"),
+            "actual_commit_sha": actual_commit_sha,
+        }
+
+
 class RunStore:
     def __init__(self, database_path: Path) -> None:
         self.database_path = database_path
@@ -661,6 +990,7 @@ class RunStore:
                     status TEXT NOT NULL,
                     branch TEXT NOT NULL,
                     worktree TEXT NOT NULL DEFAULT '',
+                    source_repo_path TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     exit_code INTEGER,
@@ -672,6 +1002,16 @@ class RunStore:
                     jira_base_url TEXT NOT NULL DEFAULT '',
                     jira_uploaded_revision INTEGER NOT NULL DEFAULT -1,
                     jira_upload_format_version INTEGER NOT NULL DEFAULT 0,
+                    github_commit_sha TEXT NOT NULL DEFAULT '',
+                    github_pr_url TEXT NOT NULL DEFAULT '',
+                    jenkins_queue_url TEXT NOT NULL DEFAULT '',
+                    jenkins_build_url TEXT NOT NULL DEFAULT '',
+                    jenkins_build_number INTEGER,
+                    jenkins_status TEXT NOT NULL DEFAULT 'not_started',
+                    jenkins_result TEXT NOT NULL DEFAULT '',
+                    jenkins_commit_sha TEXT NOT NULL DEFAULT '',
+                    jenkins_actual_commit_sha TEXT NOT NULL DEFAULT '',
+                    github_published_revision INTEGER NOT NULL DEFAULT -1,
                     log TEXT NOT NULL DEFAULT ''
                 )
                 """
@@ -711,6 +1051,25 @@ class RunStore:
                 connection.execute(
                     "ALTER TABLE runs ADD COLUMN jira_upload_format_version INTEGER NOT NULL DEFAULT 0"
                 )
+            if "source_repo_path" not in run_columns:
+                connection.execute(
+                    "ALTER TABLE runs ADD COLUMN source_repo_path TEXT NOT NULL DEFAULT ''"
+                )
+            integration_columns = {
+                "github_commit_sha": "TEXT NOT NULL DEFAULT ''",
+                "github_pr_url": "TEXT NOT NULL DEFAULT ''",
+                "jenkins_queue_url": "TEXT NOT NULL DEFAULT ''",
+                "jenkins_build_url": "TEXT NOT NULL DEFAULT ''",
+                "jenkins_build_number": "INTEGER",
+                "jenkins_status": "TEXT NOT NULL DEFAULT 'not_started'",
+                "jenkins_result": "TEXT NOT NULL DEFAULT ''",
+                "jenkins_commit_sha": "TEXT NOT NULL DEFAULT ''",
+                "jenkins_actual_commit_sha": "TEXT NOT NULL DEFAULT ''",
+                "github_published_revision": "INTEGER NOT NULL DEFAULT -1",
+            }
+            for name, declaration in integration_columns.items():
+                if name not in run_columns:
+                    connection.execute(f"ALTER TABLE runs ADD COLUMN {name} {declaration}")
             connection.execute(
                 "CREATE INDEX IF NOT EXISTS runs_issue_created ON runs(issue_key, created_at DESC)"
             )
@@ -734,11 +1093,14 @@ class RunStore:
         agent: str,
         include_attachments: bool = False,
         jira_base_url: str = "",
+        source_repo_path: str = "",
     ) -> dict[str, Any]:
         if not isinstance(include_attachments, bool):
             raise AppError("Attachment sharing selection must be a boolean.")
         if not isinstance(jira_base_url, str):
             raise AppError("Jira site URL must be text.")
+        if not isinstance(source_repo_path, str):
+            raise AppError("Local Git repository path must be text.")
         run_id = uuid.uuid4().hex
         now = datetime.now(timezone.utc).isoformat()
         branch = f"fix/{issue_key}-agent-{run_id[:8]}"
@@ -754,8 +1116,9 @@ class RunStore:
                 """
                 INSERT INTO runs
                     (id, issue_key, issue_summary, agent, status, branch, test_filter,
-                     include_attachments, jira_base_url, created_at, updated_at, log)
-                VALUES (?, ?, ?, ?, 'awaiting_approval', ?, ?, ?, ?, ?, ?, ?)
+                     include_attachments, jira_base_url, source_repo_path, created_at,
+                     updated_at, log)
+                VALUES (?, ?, ?, ?, 'awaiting_approval', ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     run_id,
@@ -766,6 +1129,7 @@ class RunStore:
                     f"*{issue_test_marker(issue_key)}*",
                     int(include_attachments),
                     jira_base_url,
+                    source_repo_path,
                     now,
                     now,
                     (
@@ -813,13 +1177,152 @@ class RunStore:
                 """
                 SELECT id, issue_key, issue_summary, agent, status, branch, worktree,
                        created_at, updated_at, exit_code, review_status, include_attachments,
-                       revision_count, jira_base_url, jira_uploaded_revision,
-                       jira_upload_format_version
+                       revision_count, jira_base_url, source_repo_path, jira_uploaded_revision,
+                       jira_upload_format_version, github_commit_sha, github_pr_url,
+                       jenkins_queue_url, jenkins_build_url, jenkins_build_number,
+                       jenkins_status, jenkins_result, jenkins_commit_sha,
+                       jenkins_actual_commit_sha, github_published_revision
                 FROM runs ORDER BY created_at DESC LIMIT ?
                 """,
                 (limit,),
             ).fetchall()
         return [self._serialize(row) for row in rows]
+
+    def set_github_publication(
+        self,
+        run_id: str,
+        commit_sha: str,
+        pr_url: str,
+        revision_count: int,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
+                UPDATE runs
+                SET github_commit_sha = ?,
+                    github_pr_url = CASE WHEN ? = '' THEN github_pr_url ELSE ? END,
+                    github_published_revision = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (commit_sha, pr_url, pr_url, revision_count, now, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise AppError("Run not found while saving GitHub publication.", 404)
+            row = connection.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise AppError("Could not load the GitHub publication state.", 500)
+        return self._serialize(row)
+
+    def set_github_commit_sha(self, run_id: str, commit_sha: str) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
+                UPDATE runs
+                SET github_commit_sha = ?,
+                    jenkins_queue_url = CASE WHEN github_commit_sha != ? THEN '' ELSE jenkins_queue_url END,
+                    jenkins_build_url = CASE WHEN github_commit_sha != ? THEN '' ELSE jenkins_build_url END,
+                    jenkins_build_number = CASE WHEN github_commit_sha != ? THEN NULL ELSE jenkins_build_number END,
+                    jenkins_status = CASE WHEN github_commit_sha != ? THEN 'not_started' ELSE jenkins_status END,
+                    jenkins_result = CASE WHEN github_commit_sha != ? THEN '' ELSE jenkins_result END,
+                    jenkins_commit_sha = CASE WHEN github_commit_sha != ? THEN '' ELSE jenkins_commit_sha END,
+                    jenkins_actual_commit_sha = CASE WHEN github_commit_sha != ? THEN '' ELSE jenkins_actual_commit_sha END,
+                    github_published_revision = CASE
+                        WHEN github_commit_sha != ? THEN -1
+                        ELSE github_published_revision
+                    END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    commit_sha,
+                    commit_sha,
+                    commit_sha,
+                    commit_sha,
+                    commit_sha,
+                    commit_sha,
+                    commit_sha,
+                    commit_sha,
+                    commit_sha,
+                    now,
+                    run_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise AppError("Run not found while saving the accepted commit.", 404)
+
+    def set_jenkins_triggered(
+        self,
+        run_id: str,
+        queue_url: str,
+        commit_sha: str,
+    ) -> dict[str, Any]:
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
+                UPDATE runs
+                SET jenkins_queue_url = ?, jenkins_build_url = '', jenkins_build_number = NULL,
+                    jenkins_status = 'queued', jenkins_result = '', jenkins_commit_sha = ?,
+                    jenkins_actual_commit_sha = '', updated_at = ?
+                WHERE id = ?
+                """,
+                (queue_url, commit_sha, now, run_id),
+            )
+            if cursor.rowcount != 1:
+                raise AppError("Run not found while recording the Jenkins build.", 404)
+            row = connection.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise AppError("Could not load the Jenkins build state.", 500)
+        return self._serialize(row)
+
+    def update_jenkins_state(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        result: str,
+        build_url: str = "",
+        build_number: int | None = None,
+        actual_commit_sha: str = "",
+    ) -> dict[str, Any]:
+        if status not in {"queued", "running", "completed", "failed", "cancelled"}:
+            raise AppError("Invalid Jenkins build status.", 500)
+        now = datetime.now(timezone.utc).isoformat()
+        with closing(self._connect()) as connection, connection:
+            cursor = connection.execute(
+                """
+                UPDATE runs
+                SET jenkins_status = ?, jenkins_result = ?,
+                    jenkins_build_url = CASE WHEN ? = '' THEN jenkins_build_url ELSE ? END,
+                    jenkins_build_number = COALESCE(?, jenkins_build_number),
+                    jenkins_actual_commit_sha = CASE
+                        WHEN ? = '' THEN jenkins_actual_commit_sha
+                        ELSE ?
+                    END,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    status,
+                    result,
+                    build_url,
+                    build_url,
+                    build_number,
+                    actual_commit_sha,
+                    actual_commit_sha,
+                    now,
+                    run_id,
+                ),
+            )
+            if cursor.rowcount != 1:
+                raise AppError("Run not found while updating Jenkins status.", 404)
+            row = connection.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if row is None:
+            raise AppError("Could not load the updated Jenkins build state.", 500)
+        return self._serialize(row)
 
     def transition(
         self,
@@ -1004,6 +1507,13 @@ class RunStore:
                 (key, value),
             )
 
+    def backfill_source_repo_paths(self, source_repo_path: str) -> None:
+        with closing(self._connect()) as connection, connection:
+            connection.execute(
+                "UPDATE runs SET source_repo_path = ? WHERE source_repo_path = ''",
+                (source_repo_path,),
+            )
+
     def has_active_runs(self) -> bool:
         with closing(self._connect()) as connection, connection:
             row = connection.execute(
@@ -1013,11 +1523,20 @@ class RunStore:
 
 
 class AgentRunner:
-    def __init__(self, config: Config, jira: JiraClient, store: RunStore) -> None:
+    def __init__(
+        self,
+        config: Config,
+        jira: JiraClient,
+        store: RunStore,
+        jenkins: JenkinsClient | None = None,
+    ) -> None:
         self.config = config
         self.jira = jira
         self.store = store
+        self.jenkins = jenkins or JenkinsClient(config)
         self._lock = threading.Lock()
+        self._jenkins_refresh_lock = threading.Lock()
+        self._last_jenkins_refresh: dict[str, float] = {}
 
     def approve_and_start(self, run_id: str) -> dict[str, Any]:
         with self._lock:
@@ -1039,7 +1558,7 @@ class AgentRunner:
                 executable = shutil.which("copilot")
                 if executable is None:
                     raise AppError("GitHub Copilot CLI was not found on PATH.", 503)
-                repo = self._validate_repo()
+                repo = self._validate_repo(run.get("source_repo_path") or None)
                 include_attachments = bool(run.get("include_attachments", 0))
                 try:
                     issue = self.jira.get_issue(
@@ -1147,7 +1666,9 @@ class AgentRunner:
                 raise AppError("Run not found.", 404)
             if run["status"] not in {"completed", "failed"}:
                 raise AppError("Only a completed or failed run can be revised.", 409)
-            repo = self._validate_repo()
+            if run.get("jenkins_status") in {"queued", "running"}:
+                raise AppError("Wait for the active Jenkins build to finish before requesting changes.", 409)
+            repo = self._validate_repo(run.get("source_repo_path") or None)
             self._validate_existing_worktree(run, repo)
             updated = self.store.request_revision(run_id, feedback)
             self.store.append_log(
@@ -1172,7 +1693,7 @@ class AgentRunner:
                 raise AppError("Run not found.", 404)
             if run["status"] not in {"completed", "failed"}:
                 raise AppError("Only a completed or failed run can be reviewed.", 409)
-            repo = self._validate_repo()
+            repo = self._validate_repo(run.get("source_repo_path") or None)
             self._validate_existing_worktree(run, repo)
 
             review_status = "accepted" if decision == "accept" else "pending"
@@ -1189,6 +1710,300 @@ class AgentRunner:
             if reviewed_run is None:
                 raise AppError("Could not load the reviewed run.", 500)
             return reviewed_run
+
+    @staticmethod
+    def _run_command(
+        command: list[str],
+        *,
+        cwd: Path,
+        timeout: int = 60,
+    ) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                command,
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout,
+                env=AgentRunner._agent_environment(),
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AppError(f"Could not run {command[0]}: {exc}", 502) from exc
+
+    @classmethod
+    def _run_gh(cls, args: list[str], cwd: Path) -> str:
+        executable = shutil.which("gh")
+        if executable is None:
+            raise AppError("GitHub CLI 'gh' is required to publish a pull request.", 503)
+        result = cls._run_command([executable, *args], cwd=cwd)
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            raise AppError(
+                "GitHub CLI failed: " + (detail[-800:] if detail else "no error details returned."),
+                502,
+            )
+        return result.stdout.strip()
+
+    @staticmethod
+    def _validated_pull_request_url(value: Any) -> str:
+        if not isinstance(value, str):
+            raise AppError("GitHub did not return a pull request URL.", 502)
+        parsed_url = urlparse(value)
+        if (
+            parsed_url.scheme != "https"
+            or parsed_url.hostname != "github.com"
+            or parsed_url.username is not None
+            or parsed_url.password is not None
+            or not re.fullmatch(r"/[^/]+/[^/]+/pull/[1-9][0-9]*", parsed_url.path)
+            or parsed_url.query
+            or parsed_url.fragment
+        ):
+            raise AppError("GitHub returned an invalid pull request URL.", 502)
+        return value
+
+    def publish_accepted_fix(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise AppError("Run not found.", 404)
+            if run["status"] != "completed" or run.get("review_status") != "accepted":
+                raise AppError(
+                    "Only an accepted fix with passing focused verification can be published.",
+                    409,
+                )
+            if run.get("jenkins_status") in {"queued", "running"}:
+                raise AppError("Wait for the active Jenkins build to finish before publishing again.", 409)
+            expected_branch = f"fix/{run['issue_key']}-agent-{run_id[:8]}"
+            if run.get("branch") != expected_branch:
+                raise AppError("The run branch does not match its registered issue and run ID.", 409)
+            repo = self._validate_repo(run.get("source_repo_path") or None)
+            worktree = self._validate_existing_worktree(run, repo)
+            report = self.get_change_report(run, include_full_diff=True)
+            if report["unavailableReason"]:
+                raise AppError(report["unavailableReason"], 409)
+            if report["outOfScope"]:
+                raise AppError(
+                    "Cannot publish changes outside src/, include/, and tests/: "
+                    + ", ".join(report["outOfScope"]),
+                    409,
+                )
+
+            head_result = self._run_command(
+                ["git", "rev-parse", "HEAD"],
+                cwd=worktree,
+            )
+            if head_result.returncode != 0:
+                raise AppError("Could not identify the accepted branch commit.", 502)
+            head = head_result.stdout.strip()
+            if not re.fullmatch(r"[0-9a-fA-F]{40,64}", head):
+                raise AppError("Git returned an invalid commit SHA for the accepted branch.", 502)
+            published_sha = str(run.get("github_commit_sha", ""))
+            if report["files"]:
+                paths = [item["path"] for item in report["files"]]
+                if any(
+                    Path(path).is_absolute()
+                    or ".." in Path(path).parts
+                    or not path.startswith(("src/", "include/", "tests/"))
+                    for path in paths
+                ):
+                    raise AppError("The worktree contains an unsafe path; refusing to publish.", 409)
+                staged = self._run_command(
+                    ["git", "add", "--", *paths],
+                    cwd=worktree,
+                )
+                if staged.returncode != 0:
+                    raise AppError(
+                        f"Could not stage the accepted changes: {(staged.stderr or staged.stdout)[-800:]}",
+                        502,
+                    )
+                staged_paths_result = self._run_command(
+                    ["git", "diff", "--cached", "--name-only"],
+                    cwd=worktree,
+                )
+                if staged_paths_result.returncode != 0:
+                    raise AppError("Could not verify the staged publication contents.", 502)
+                staged_paths = set(staged_paths_result.stdout.splitlines())
+                if staged_paths != set(paths):
+                    raise AppError(
+                        "The staged files no longer match the reviewed change report; refusing to publish.",
+                        409,
+                    )
+                title = re.sub(r"\s+", " ", run["issue_summary"]).strip()[:180]
+                commit = self._run_command(
+                    [
+                        "git",
+                        "commit",
+                        "-m",
+                        f"{run['issue_key']}: {title}",
+                        "-m",
+                        f"Orchestrator run: {run_id}",
+                        "-m",
+                        "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+                    ],
+                    cwd=worktree,
+                    timeout=120,
+                )
+                if commit.returncode != 0:
+                    raise AppError(
+                        f"Could not commit the accepted changes: {(commit.stderr or commit.stdout)[-800:]}",
+                        502,
+                    )
+                head_result = self._run_command(["git", "rev-parse", "HEAD"], cwd=worktree)
+                if head_result.returncode != 0:
+                    raise AppError("Could not identify the accepted commit.", 502)
+                head = head_result.stdout.strip()
+                if not re.fullmatch(r"[0-9a-fA-F]{40,64}", head):
+                    raise AppError("Git returned an invalid commit SHA for the accepted change.", 502)
+                published_sha = head
+                self.store.set_github_commit_sha(run_id, published_sha)
+            elif not published_sha or published_sha != head:
+                raise AppError("There are no uncommitted changes to publish for this run.", 409)
+
+            push = self._run_command(
+                ["git", "push", "-u", "origin", run["branch"]],
+                cwd=worktree,
+                timeout=120,
+            )
+            if push.returncode != 0:
+                detail = (push.stderr or push.stdout).strip()
+                raise AppError(
+                    "Could not push the accepted branch to origin: "
+                    + (detail[-800:] if detail else "no error details returned."),
+                    502,
+                )
+
+            existing = self._run_gh(
+                ["pr", "list", "--head", run["branch"], "--json", "url", "--limit", "1"],
+                worktree,
+            )
+            try:
+                pull_requests = json.loads(existing)
+            except json.JSONDecodeError as exc:
+                raise AppError("GitHub CLI returned malformed pull request data.", 502) from exc
+            pull_request_url = ""
+            if isinstance(pull_requests, list) and pull_requests:
+                first = pull_requests[0]
+                if isinstance(first, dict):
+                    pull_request_url = self._validated_pull_request_url(first.get("url"))
+            if not pull_request_url:
+                pull_request_title = re.sub(r"\s+", " ", run["issue_summary"]).strip()[:180]
+                issue_url = (
+                    f"{run.get('jira_base_url', '').rstrip('/')}/browse/"
+                    f"{quote(run['issue_key'], safe='-')}"
+                )
+                body = (
+                    f"Fixes {run['issue_key']} ({issue_url}).\n\n"
+                    f"Orchestrator run: `{run_id}`\n"
+                    f"Focused verification: `{run.get('test_filter') or 'not recorded'}`."
+                )
+                created = self._run_gh(
+                    [
+                        "pr",
+                        "create",
+                        "--title",
+                        f"{run['issue_key']}: {pull_request_title or 'Accepted fix'}",
+                        "--body",
+                        body,
+                    ],
+                    worktree,
+                )
+                pull_request_url = self._validated_pull_request_url(created.splitlines()[-1] if created else "")
+
+            self.store.set_github_publication(
+                run_id,
+                published_sha,
+                pull_request_url,
+                int(run.get("revision_count", 0)),
+            )
+            self.store.append_log(
+                run_id,
+                f"\nPublished accepted commit {published_sha[:12]} and linked pull request "
+                f"{pull_request_url}.\n",
+            )
+            updated = self.store.get_run(run_id)
+            if updated is None:
+                raise AppError("Could not load the published run.", 500)
+            return updated
+
+    def trigger_jenkins_build(self, run_id: str) -> dict[str, Any]:
+        with self._lock:
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise AppError("Run not found.", 404)
+            if (
+                run["status"] != "completed"
+                or run.get("review_status") != "accepted"
+                or not run.get("github_pr_url")
+                or not run.get("github_commit_sha")
+                or int(run.get("github_published_revision", -1))
+                != int(run.get("revision_count", 0))
+            ):
+                raise AppError(
+                    "Accept and publish the fix as a GitHub pull request before triggering Jenkins.",
+                    409,
+                )
+            if not re.fullmatch(r"[0-9a-fA-F]{40,64}", run["github_commit_sha"]):
+                raise AppError("The published Git commit SHA is invalid; refusing to trigger Jenkins.", 409)
+            if run.get("jenkins_status") in {"queued", "running"}:
+                raise AppError("A Jenkins build is already queued or running for this run.", 409)
+            queue_url = self.jenkins.trigger_branch_build(run["branch"])
+            self.store.set_jenkins_triggered(
+                run_id,
+                queue_url,
+                str(run["github_commit_sha"]),
+            )
+            self.store.append_log(
+                run_id,
+                f"\nJenkins build queued for commit {run['github_commit_sha'][:12]}.\n",
+            )
+            updated = self.store.get_run(run_id)
+            if updated is None:
+                raise AppError("Could not load the Jenkins build state.", 500)
+            return updated
+
+    def refresh_jenkins_build(self, run_id: str) -> dict[str, Any]:
+        with self._jenkins_refresh_lock:
+            run = self.store.get_run(run_id)
+            if run is None:
+                raise AppError("Run not found.", 404)
+            if run.get("jenkins_status") not in {"queued", "running"}:
+                return run
+            now = time.monotonic()
+            if now - self._last_jenkins_refresh.get(run_id, 0.0) < 10:
+                return run
+            self._last_jenkins_refresh[run_id] = now
+            refreshed = self.jenkins.refresh_build(
+                run["jenkins_queue_url"],
+                run["jenkins_commit_sha"],
+                run.get("jenkins_build_url", ""),
+            )
+            updated = self.store.update_jenkins_state(run_id, **refreshed)
+            if (
+                updated["jenkins_status"] != run["jenkins_status"]
+                or updated["jenkins_result"] != run["jenkins_result"]
+            ):
+                self.store.append_log(
+                    run_id,
+                    f"\nJenkins build status changed to {updated['jenkins_status']}"
+                    + (f" ({updated['jenkins_result']})" if updated["jenkins_result"] else "")
+                    + (
+                        f"; build #{updated['jenkins_build_number']} at "
+                        f"{updated['jenkins_build_url']}"
+                        if updated.get("jenkins_build_url")
+                        else ""
+                    )
+                    + (
+                        f"; reported commit {updated['jenkins_actual_commit_sha']}"
+                        if updated.get("jenkins_actual_commit_sha")
+                        else ""
+                    )
+                    + ".\n",
+                )
+                updated = self.store.get_run(run_id)
+                if updated is None:
+                    raise AppError("Could not load the refreshed Jenkins build state.", 500)
+            return updated
 
     @staticmethod
     def _agent_environment() -> dict[str, str]:
@@ -1210,10 +2025,10 @@ class AgentRunner:
         environment["GIT_TERMINAL_PROMPT"] = "0"
         return environment
 
-    def _validate_repo(self) -> Path:
-        repo = self.config.repo_path
+    def _validate_repo(self, repo_path: str | Path | None = None) -> Path:
+        repo = Path(repo_path).expanduser() if repo_path is not None else self.config.repo_path
         if not repo.is_dir():
-            raise AppError("SOURCE_REPO_PATH does not point to a directory.", 503)
+            raise AppError("The configured source repository does not point to a directory.", 503)
         try:
             result = subprocess.run(
                 ["git", "rev-parse", "--show-toplevel"],
@@ -1224,7 +2039,7 @@ class AgentRunner:
                 timeout=10,
             )
         except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-            raise AppError("SOURCE_REPO_PATH must be a valid Git repository.", 503) from exc
+            raise AppError("The configured source path must be a valid Git repository.", 503) from exc
         return Path(result.stdout.strip()).resolve()
 
     def _create_attachment_directory(self, run_id: str) -> Path:
@@ -1330,6 +2145,9 @@ class AgentRunner:
             rf"^fix/{re.escape(issue_key)}(?:-agent-[0-9a-f]{{8}})?$"
         )
         for previous in self.store.list_issue_runs(issue_key, run["id"]):
+            previous_repo = previous.get("source_repo_path")
+            if previous_repo and Path(previous_repo).resolve() != repo.resolve():
+                continue
             old_branch = previous["branch"]
             if previous["status"] != "failed" or not expected_branch.fullmatch(old_branch):
                 continue
@@ -1839,7 +2657,7 @@ class AgentRunner:
             base_url = normalize_jira_base_url(
                 run.get("jira_base_url") or self.jira.config.jira_base_url
             )
-            repo = self._validate_repo()
+            repo = self._validate_repo(run.get("source_repo_path") or None)
             self._validate_existing_worktree(run, repo)
             changes = self.get_change_report(run, include_full_diff=True)
             if changes["unavailableReason"]:
@@ -2165,9 +2983,13 @@ class Orchestrator:
         saved_base_url = self.store.get_setting("jira_base_url")
         if saved_base_url is not None:
             config = replace(config, jira_base_url=normalize_jira_base_url(saved_base_url))
+        saved_repo_path = self.store.get_setting("source_repo_path")
+        if saved_repo_path is not None:
+            config = replace(config, repo_path=Path(saved_repo_path).expanduser().resolve())
         self.config = config
         self.jira = JiraClient(config)
-        self.runner = AgentRunner(config, self.jira, self.store)
+        self.jenkins = JenkinsClient(config)
+        self.runner = AgentRunner(config, self.jira, self.store, self.jenkins)
         self._jira_config_lock = threading.Lock()
 
     def search_issues(self, jql: str | None = None) -> dict[str, Any]:
@@ -2199,6 +3021,17 @@ class Orchestrator:
             self.runner.jira = jira
         return base_url
 
+    def set_source_repo_path(self, value: str) -> Path:
+        repo_path = normalize_source_repo_path(value)
+        with self.runner._lock:
+            if self.config.repo_path.name != "__set_SOURCE_REPO_PATH__":
+                self.store.backfill_source_repo_paths(str(self.config.repo_path))
+            config = replace(self.config, repo_path=repo_path)
+            self.store.set_setting("source_repo_path", str(repo_path))
+            self.config = config
+            self.runner.config = config
+        return repo_path
+
     def create_assignment(self, data: dict[str, Any]) -> dict[str, Any]:
         issue_key = data.get("issueKey")
         agent = data.get("agent")
@@ -2212,18 +3045,21 @@ class Orchestrator:
             raise AppError("Issue summary must be text.")
         if not isinstance(include_attachments, bool):
             raise AppError("Attachment sharing selection must be a boolean.")
-        return self.store.create_run(
-            issue_key,
-            summary,
-            agent,
-            include_attachments,
-            self.config.jira_base_url,
-        )
+        with self.runner._lock:
+            repo = self.runner._validate_repo()
+            return self.store.create_run(
+                issue_key,
+                summary,
+                agent,
+                include_attachments,
+                self.config.jira_base_url,
+                str(repo),
+            )
 
 
 def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
-        server_version = "ProjectDevOrchestrator/0.1"
+        server_version = "LoopRunner/1.0.0"
 
         def _send_json(self, data: dict[str, Any], status: int = 200) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -2294,6 +3130,12 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                         ),
                         "jiraBaseUrl": orchestrator.config.jira_base_url,
                         "repoConfigured": orchestrator.config.repo_path.is_dir(),
+                        "sourceRepoPath": (
+                            str(orchestrator.config.repo_path)
+                            if orchestrator.config.repo_path.name != "__set_SOURCE_REPO_PATH__"
+                            else ""
+                        ),
+                        "jenkinsConfigured": orchestrator.jenkins.configured,
                         "supportedAgents": list(AGENTS.keys()),
                     }
                 )
@@ -2310,6 +3152,7 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                 run = orchestrator.store.get_run(run_id)
                 if run is None:
                     raise AppError("Run not found.", 404)
+                run = orchestrator.runner.refresh_jenkins_build(run_id)
                 if run["status"] in {"completed", "failed", "cancelled"} or (
                     run["status"] == "awaiting_approval"
                     and run.get("revision_count", 0) > 0
@@ -2333,6 +3176,15 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                         {"jiraBaseUrl": orchestrator.set_jira_base_url(base_url)}
                     )
                     return
+                if parsed.path == "/api/config/repository":
+                    data = self._read_json()
+                    repo_path = data.get("path")
+                    if not isinstance(repo_path, str):
+                        raise AppError("Local Git repository path must be text.")
+                    self._send_json(
+                        {"sourceRepoPath": str(orchestrator.set_source_repo_path(repo_path))}
+                    )
+                    return
                 if parsed.path == "/api/issues/search":
                     data = self._read_json()
                     jql = data.get("jql")
@@ -2345,6 +3197,30 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                     self._send_json({"run": run}, 201)
                     return
                 prefix = "/api/runs/"
+                suffix = "/publish"
+                if parsed.path.startswith(prefix) and parsed.path.endswith(suffix):
+                    run_id = parsed.path[len(prefix) : -len(suffix)]
+                    if not RUN_ID_RE.fullmatch(run_id):
+                        raise AppError("Invalid run ID.", 400)
+                    if self.headers.get("Content-Length", "0") not in ("0", ""):
+                        raise AppError("Publish endpoint does not accept a request body.", 400)
+                    self._send_json(
+                        {"run": orchestrator.runner.publish_accepted_fix(run_id)},
+                        200,
+                    )
+                    return
+                suffix = "/jenkins"
+                if parsed.path.startswith(prefix) and parsed.path.endswith(suffix):
+                    run_id = parsed.path[len(prefix) : -len(suffix)]
+                    if not RUN_ID_RE.fullmatch(run_id):
+                        raise AppError("Invalid run ID.", 400)
+                    if self.headers.get("Content-Length", "0") not in ("0", ""):
+                        raise AppError("Jenkins trigger endpoint does not accept a request body.", 400)
+                    self._send_json(
+                        {"run": orchestrator.runner.trigger_jenkins_build(run_id)},
+                        202,
+                    )
+                    return
                 suffix = "/upload"
                 if parsed.path.startswith(prefix) and parsed.path.endswith(suffix):
                     run_id = parsed.path[len(prefix) : -len(suffix)]

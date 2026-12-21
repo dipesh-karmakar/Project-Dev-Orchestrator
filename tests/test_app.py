@@ -1,3 +1,15 @@
+# @file      test_app.py
+# @brief     Tests LoopRunner configuration, integrations, and run workflows.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-21
+# @version   1.0.0
+#
+# @details   Exercises the dashboard's validation, persistence, HTTP API, Git,
+#            Jira, Jenkins, and agent orchestration behavior.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
+
 import io
 import json
 import os
@@ -5,21 +17,25 @@ import sqlite3
 import subprocess
 import tempfile
 import unittest
+from dataclasses import replace
 from email.message import Message
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from app import (
     AGENTS,
     AgentRunner,
     AppError,
     Config,
+    JenkinsClient,
     JiraClient,
     Orchestrator,
     RunStore,
     adf_to_text,
     make_handler,
+    normalize_jenkins_base_url,
     normalize_jira_base_url,
+    normalize_source_repo_path,
 )
 
 
@@ -278,14 +294,178 @@ class JiraAuthenticationTests(unittest.TestCase):
         open_url.assert_not_called()
 
 
+class JenkinsClientTests(unittest.TestCase):
+    def setUp(self):
+        self.client = JenkinsClient(
+            Config(
+                jira_base_url="",
+                jira_project_key="",
+                jira_email="",
+                repo_path=Path("/tmp/repository"),
+                base_ref="main",
+                state_dir=Path("/tmp/state"),
+                worktree_dir=Path("/tmp/worktrees"),
+                host="127.0.0.1",
+                port=8765,
+                jenkins_url="https://jenkins.example/ci",
+                jenkins_multibranch_job_path="job/folder/job/bubble-sort",
+                jenkins_username="tester",
+            )
+        )
+
+    def test_normalizes_and_rejects_unsafe_jenkins_urls(self):
+        self.assertEqual(
+            "https://jenkins.example/jenkins",
+            normalize_jenkins_base_url("https://jenkins.example/jenkins/"),
+        )
+        self.assertEqual(
+            "http://localhost:8080",
+            normalize_jenkins_base_url("http://localhost:8080"),
+        )
+        for value in (
+            "http://jenkins.example",
+            "https://user:pass@jenkins.example",
+            "https://jenkins.example?token=secret",
+        ):
+            with self.subTest(value=value), self.assertRaises(AppError):
+                normalize_jenkins_base_url(value)
+
+    def test_triggers_the_configured_multibranch_job_for_encoded_branch(self):
+        with patch.object(
+            self.client,
+            "_authorized_request",
+            side_effect=[
+                (200, {}, b'{"name":"fix/BS-8-agent-a1b2c3d4"}'),
+                (201, {"Location": "/ci/queue/item/42/"}, b""),
+            ],
+        ) as request:
+            queue_url = self.client.trigger_branch_build("fix/BS-8-agent-a1b2c3d4")
+
+        self.assertEqual("https://jenkins.example/ci/queue/item/42/", queue_url)
+        self.assertIn(
+            "/ci/job/folder/job/bubble-sort/job/fix%2FBS-8-agent-a1b2c3d4/api/json",
+            request.call_args_list[0].args[0],
+        )
+        self.assertEqual("POST", request.call_args_list[1].kwargs["method"])
+
+    def test_uses_keyring_token_only_in_jenkins_authorization_header(self):
+        response = MagicMock()
+        response.status = 200
+        response.headers = {}
+        response.read.return_value = b"{}"
+        response.__enter__.return_value = response
+        with (
+            patch.object(self.client, "_get_token", return_value="not-a-real-token"),
+            patch("app.urlopen", return_value=response) as open_url,
+        ):
+            self.client._authorized_request("https://jenkins.example/ci/api/json")
+
+        request = open_url.call_args.args[0]
+        self.assertTrue(request.get_header("Authorization").startswith("Basic "))
+        self.assertNotIn("not-a-real-token", request.full_url)
+
+    def test_refreshes_queue_into_exact_completed_build_result(self):
+        expected_commit_sha = "a" * 40
+        with patch.object(
+            self.client,
+            "_get_json",
+            side_effect=[
+                {
+                    "executable": {
+                        "number": 17,
+                        "url": "https://jenkins.example/ci/job/fix/17/",
+                    }
+                },
+                {
+                    "number": 17,
+                    "url": "https://jenkins.example/ci/job/fix/17/",
+                    "building": False,
+                    "result": "SUCCESS",
+                    "actions": [
+                        {"lastBuiltRevision": {"SHA1": expected_commit_sha}}
+                    ],
+                },
+            ],
+        ) as get_json:
+            result = self.client.refresh_build(
+                "https://jenkins.example/ci/queue/item/42/",
+                expected_commit_sha,
+            )
+
+        self.assertEqual(
+            {
+                "status": "completed",
+                "result": "SUCCESS",
+                "build_url": "https://jenkins.example/ci/job/fix/17/",
+                "build_number": 17,
+                "actual_commit_sha": expected_commit_sha,
+            },
+            result,
+        )
+        self.assertEqual(2, get_json.call_count)
+
+    def test_rejects_success_for_a_different_commit(self):
+        expected_commit_sha = "a" * 40
+        actual_commit_sha = "b" * 40
+        with patch.object(
+            self.client,
+            "_get_json",
+            return_value={
+                "number": 17,
+                "url": "https://jenkins.example/ci/job/fix/17/",
+                "building": False,
+                "result": "SUCCESS",
+                "actions": [{"lastBuiltRevision": {"SHA1": actual_commit_sha}}],
+            },
+        ):
+            result = self.client.refresh_build(
+                "https://jenkins.example/ci/queue/item/42/",
+                expected_commit_sha,
+                "https://jenkins.example/ci/job/fix/17/",
+            )
+
+        self.assertEqual("failed", result["status"])
+        self.assertEqual("COMMIT_MISMATCH", result["result"])
+        self.assertEqual(actual_commit_sha, result["actual_commit_sha"])
+
+    def test_does_not_accept_success_without_scm_revision_metadata(self):
+        with patch.object(
+            self.client,
+            "_get_json",
+            return_value={
+                "number": 17,
+                "url": "https://jenkins.example/ci/job/fix/17/",
+                "building": False,
+                "result": "SUCCESS",
+                "actions": [],
+            },
+        ):
+            result = self.client.refresh_build(
+                "https://jenkins.example/ci/queue/item/42/",
+                "a" * 40,
+                "https://jenkins.example/ci/job/fix/17/",
+            )
+
+        self.assertEqual("failed", result["status"])
+        self.assertEqual("COMMIT_UNVERIFIED", result["result"])
+        self.assertEqual("", result["actual_commit_sha"])
+
+    def test_rejects_a_jenkins_redirect_outside_the_configured_server(self):
+        with self.assertRaisesRegex(AppError, "outside the configured server"):
+            self.client._validate_server_url("https://attacker.example/queue/item/1/")
+
+
 class JiraUrlConfigTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
+        repository = Path(self.temp_dir.name) / "repository"
+        repository.mkdir()
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
         self.config = Config(
             jira_base_url="https://old-site.atlassian.net",
             jira_project_key="BS",
             jira_email="user@example.com",
-            repo_path=Path(self.temp_dir.name) / "repository",
+            repo_path=repository,
             base_ref="HEAD",
             state_dir=Path(self.temp_dir.name) / "state",
             worktree_dir=Path(self.temp_dir.name) / "worktrees",
@@ -335,6 +515,60 @@ class JiraUrlConfigTests(unittest.TestCase):
                 orchestrator.set_jira_base_url("https://new-site.atlassian.net")
         self.assertIsNone(orchestrator.store.get_setting("jira_base_url"))
         self.assertEqual("https://old-site.atlassian.net", orchestrator.config.jira_base_url)
+
+    def test_saves_and_reloads_a_verified_source_repository(self):
+        repository = Path(self.temp_dir.name) / "checkout"
+        repository.mkdir()
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        orchestrator = Orchestrator(self.config)
+
+        saved_path = orchestrator.set_source_repo_path(str(repository))
+
+        self.assertEqual(repository.resolve(), saved_path)
+        self.assertEqual(str(repository.resolve()), orchestrator.store.get_setting("source_repo_path"))
+        restarted = Orchestrator(self.config)
+        self.assertEqual(repository.resolve(), restarted.config.repo_path)
+
+    def test_source_repository_path_must_be_an_absolute_git_checkout(self):
+        with self.assertRaisesRegex(AppError, "absolute path"):
+            normalize_source_repo_path("relative/repository")
+        with self.assertRaisesRegex(AppError, "invalid character"):
+            normalize_source_repo_path("/tmp/\0repository")
+        with self.assertRaisesRegex(AppError, "valid Git repository"):
+            normalize_source_repo_path(self.temp_dir.name)
+
+    def test_each_run_keeps_the_repository_path_captured_at_assignment(self):
+        first_repo = Path(self.temp_dir.name) / "first"
+        second_repo = Path(self.temp_dir.name) / "second"
+        for repository in (first_repo, second_repo):
+            repository.mkdir()
+            subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        config = replace(self.config, repo_path=first_repo)
+        orchestrator = Orchestrator(config)
+
+        first_run = orchestrator.create_assignment(
+            {"issueKey": "BS-20", "summary": "First", "agent": "github-copilot"}
+        )
+        orchestrator.set_source_repo_path(str(second_repo))
+        second_run = orchestrator.create_assignment(
+            {"issueKey": "BS-21", "summary": "Second", "agent": "github-copilot"}
+        )
+
+        self.assertEqual(str(first_repo), first_run["source_repo_path"])
+        self.assertEqual(str(second_repo.resolve()), second_run["source_repo_path"])
+
+    def test_existing_runs_keep_the_repository_configured_before_the_path_change(self):
+        second_repo = Path(self.temp_dir.name) / "next-checkout"
+        second_repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(second_repo)], check=True)
+        orchestrator = Orchestrator(self.config)
+        legacy_run = orchestrator.store.create_run(
+            "BS-22", "Legacy run", "github-copilot"
+        )
+
+        orchestrator.set_source_repo_path(str(second_repo))
+
+        self.assertEqual(str(self.config.repo_path), orchestrator.store.get_run(legacy_run["id"])["source_repo_path"])
 
     def test_assignment_persists_the_attachment_radio_selection(self):
         orchestrator = Orchestrator(self.config)
@@ -404,6 +638,29 @@ class HttpResponseTests(unittest.TestCase):
         handler.send_response.assert_called_once_with(202)
         self.assertIn(b'"status": "awaiting_approval"', handler.wfile.getvalue())
 
+    def test_repository_config_endpoint_saves_the_local_path(self):
+        orchestrator = Mock()
+        orchestrator.set_source_repo_path.return_value = Path("/tmp/local-checkout")
+        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler = object.__new__(handler_type)
+        handler.path = "/api/config/repository"
+        handler.headers = Message()
+        handler.headers["Content-Type"] = "application/json"
+        body = b'{"path":"/tmp/local-checkout"}'
+        handler.headers["Content-Length"] = str(len(body))
+        handler.rfile = io.BytesIO(body)
+        handler.wfile = io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler._check_local_request = Mock()
+
+        handler.do_POST()
+
+        orchestrator.set_source_repo_path.assert_called_once_with("/tmp/local-checkout")
+        handler.send_response.assert_called_once_with(200)
+        self.assertIn(b"/tmp/local-checkout", handler.wfile.getvalue())
+
     def test_review_endpoint_forwards_accept_decision_to_the_runner(self):
         run_id = "b" * 32
         orchestrator = Mock()
@@ -460,6 +717,54 @@ class HttpResponseTests(unittest.TestCase):
         handler.send_response.assert_called_once_with(200)
         self.assertIn(b'"uploaded_files"', handler.wfile.getvalue())
 
+    def test_publish_endpoint_forwards_run_id_to_the_runner(self):
+        run_id = "d" * 32
+        orchestrator = Mock()
+        orchestrator.runner.publish_accepted_fix.return_value = {
+            "id": run_id,
+            "github_pr_url": "https://github.com/example/repo/pull/42",
+        }
+        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler = object.__new__(handler_type)
+        handler.path = f"/api/runs/{run_id}/publish"
+        handler.headers = Message()
+        handler.rfile = io.BytesIO()
+        handler.wfile = io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler._check_local_request = Mock()
+
+        handler.do_POST()
+
+        orchestrator.runner.publish_accepted_fix.assert_called_once_with(run_id)
+        handler.send_response.assert_called_once_with(200)
+        self.assertIn(b"github.com/example/repo/pull/42", handler.wfile.getvalue())
+
+    def test_jenkins_endpoint_forwards_run_id_to_the_runner(self):
+        run_id = "e" * 32
+        orchestrator = Mock()
+        orchestrator.runner.trigger_jenkins_build.return_value = {
+            "id": run_id,
+            "jenkins_status": "queued",
+        }
+        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler = object.__new__(handler_type)
+        handler.path = f"/api/runs/{run_id}/jenkins"
+        handler.headers = Message()
+        handler.rfile = io.BytesIO()
+        handler.wfile = io.BytesIO()
+        handler.send_response = Mock()
+        handler.send_header = Mock()
+        handler.end_headers = Mock()
+        handler._check_local_request = Mock()
+
+        handler.do_POST()
+
+        orchestrator.runner.trigger_jenkins_build.assert_called_once_with(run_id)
+        handler.send_response.assert_called_once_with(202)
+        self.assertIn(b'"jenkins_status": "queued"', handler.wfile.getvalue())
+
 
 class RunStoreTests(unittest.TestCase):
     def setUp(self):
@@ -477,6 +782,9 @@ class RunStoreTests(unittest.TestCase):
         self.assertEqual("", run["jira_base_url"])
         self.assertEqual(-1, run["jira_uploaded_revision"])
         self.assertEqual(0, run["jira_upload_format_version"])
+        self.assertEqual(-1, run["github_published_revision"])
+        self.assertEqual("not_started", run["jenkins_status"])
+        self.assertEqual("", run["jenkins_commit_sha"])
         self.assertEqual(f"fix/BS-1-agent-{run['id'][:8]}", run["branch"])
         self.assertEqual("*BS1_*", run["test_filter"])
 
@@ -597,6 +905,46 @@ class RunStoreTests(unittest.TestCase):
         self.assertEqual("pending", run["review_status"])
         self.assertEqual(0, run["include_attachments"])
         self.assertEqual(-1, run["jira_uploaded_revision"])
+        self.assertEqual("", run["github_commit_sha"])
+        self.assertEqual("", run["github_pr_url"])
+        self.assertEqual("not_started", run["jenkins_status"])
+
+    def test_persists_github_and_jenkins_status_for_each_commit(self):
+        run = self.store.create_run("BS-3", "Example", "github-copilot")
+        self.store.transition(run["id"], "running", worktree="/tmp/BS-3")
+        self.store.transition(run["id"], "completed", exit_code=0)
+        self.store.set_review_status(run["id"], "accepted")
+        first_sha = "a" * 40
+        pr_url = "https://github.com/example/repo/pull/42"
+
+        published = self.store.set_github_publication(run["id"], first_sha, pr_url, 0)
+        self.assertEqual(first_sha, published["github_commit_sha"])
+        self.assertEqual(pr_url, published["github_pr_url"])
+        self.assertEqual(0, published["github_published_revision"])
+        self.store.set_jenkins_triggered(
+            run["id"],
+            "https://jenkins.example/queue/item/1/",
+            first_sha,
+        )
+        self.store.update_jenkins_state(
+            run["id"],
+            status="completed",
+            result="SUCCESS",
+            build_url="https://jenkins.example/job/BS-3/1/",
+            build_number=1,
+        )
+
+        next_revision = self.store.request_revision(run["id"], "Change the fix.")
+        self.store.transition(run["id"], "running", worktree="/tmp/BS-3")
+        self.store.transition(run["id"], "completed", exit_code=0)
+        self.store.set_review_status(run["id"], "accepted")
+        self.store.set_github_commit_sha(run["id"], "b" * 40)
+        updated = self.store.get_run(run["id"])
+        self.assertEqual(next_revision["revision_count"], updated["revision_count"])
+        self.assertEqual("not_started", updated["jenkins_status"])
+        self.assertEqual("", updated["jenkins_build_url"])
+        self.assertEqual("", updated["jenkins_commit_sha"])
+        self.assertEqual(-1, updated["github_published_revision"])
 
 
 class ConfigTests(unittest.TestCase):
@@ -610,6 +958,31 @@ class ConfigTests(unittest.TestCase):
             },
         ):
             with self.assertRaises(AppError):
+                Config.from_env()
+
+    def test_loads_optional_jenkins_multibranch_settings(self):
+        with patch.dict(
+            os.environ,
+            {
+                "JENKINS_URL": "https://jenkins.example/ci/",
+                "JENKINS_MULTIBRANCH_JOB_PATH": "job/team/job/bubble-sort",
+                "JENKINS_USERNAME": "jenkins-user",
+            },
+        ):
+            config = Config.from_env()
+        self.assertEqual("https://jenkins.example/ci", config.jenkins_url)
+        self.assertEqual("job/team/job/bubble-sort", config.jenkins_multibranch_job_path)
+        self.assertEqual("jenkins-user", config.jenkins_username)
+
+    def test_rejects_malformed_jenkins_job_paths(self):
+        with patch.dict(
+            os.environ,
+            {
+                "JENKINS_URL": "https://jenkins.example",
+                "JENKINS_MULTIBRANCH_JOB_PATH": "folder/job/bubble-sort",
+            },
+        ):
+            with self.assertRaisesRegex(AppError, "JENKINS_MULTIBRANCH_JOB_PATH"):
                 Config.from_env()
 
     def test_agent_allowlist_contains_only_copilot_for_v1(self):
@@ -956,6 +1329,191 @@ class BranchArchiveTests(unittest.TestCase):
             (self.old_worktree / "src" / "bubble_sort.c").read_text(encoding="utf-8"),
         )
         self.assertTrue(self.new_run["branch"].startswith("fix/BS-5-agent-"))
+
+
+class GitHubPublishTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp_dir.name)
+        self.repo = self.root / "source"
+        self.remote = self.root / "origin.git"
+        self.worktree_root = self.root / "worktrees"
+        self.worktree = self.worktree_root / "BS-12-test"
+        self.repo.mkdir()
+        self.worktree_root.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "config", "user.name", "Test User"],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.repo), "config", "user.email", "test@example.com"],
+            check=True,
+        )
+        source_file = self.repo / "src" / "bubble_sort.c"
+        source_file.parent.mkdir()
+        source_file.write_text("before\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "add", "src/bubble_sort.c"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-qm", "base"], check=True)
+        subprocess.run(["git", "init", "-q", "--bare", str(self.remote)], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.repo), "remote", "add", "origin", str(self.remote)],
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(self.repo), "push", "-qu", "origin", "main"],
+            check=True,
+        )
+
+        self.store = RunStore(self.root / "state" / "runs.sqlite3")
+        self.run = self.store.create_run("BS-12", "Sort regression", "github-copilot")
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(self.repo),
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                self.run["branch"],
+                str(self.worktree),
+                "main",
+            ],
+            check=True,
+        )
+        (self.worktree / "src" / "bubble_sort.c").write_text("after\n", encoding="utf-8")
+        test_file = self.worktree / "tests" / "test_bs12.cpp"
+        test_file.parent.mkdir()
+        test_file.write_text("TEST(BubbleSort, BS12_Regression) {}\n", encoding="utf-8")
+        self.store.transition(self.run["id"], "running", worktree=str(self.worktree))
+        self.store.transition(self.run["id"], "completed", exit_code=0)
+        self.store.set_review_status(self.run["id"], "accepted")
+        self.config = Config(
+            jira_base_url="https://example.atlassian.net",
+            jira_project_key="BS",
+            jira_email="tester@example.com",
+            repo_path=self.repo,
+            base_ref="main",
+            state_dir=self.root / "state",
+            worktree_dir=self.worktree_root,
+            host="127.0.0.1",
+            port=8765,
+        )
+        self.runner = AgentRunner(self.config, Mock(), self.store)
+
+    def tearDown(self):
+        self.temp_dir.cleanup()
+
+    def test_publishes_only_an_accepted_passing_change_and_reuses_existing_pr(self):
+        pull_request_url = "https://github.com/example/repo/pull/42"
+        with patch.object(
+            self.runner,
+            "_run_gh",
+            side_effect=[
+                "[]",
+                pull_request_url,
+                json.dumps([{"url": pull_request_url}]),
+            ],
+        ) as gh:
+            published = self.runner.publish_accepted_fix(self.run["id"])
+            commit_count = subprocess.run(
+                ["git", "-C", str(self.worktree), "rev-list", "--count", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            repeated = self.runner.publish_accepted_fix(self.run["id"])
+
+        self.assertEqual(pull_request_url, published["github_pr_url"])
+        self.assertEqual(self.run["branch"], published["branch"])
+        self.assertEqual(0, published["github_published_revision"])
+        self.assertEqual(published["github_commit_sha"], repeated["github_commit_sha"])
+        self.assertEqual(commit_count, subprocess.run(
+            ["git", "-C", str(self.worktree), "rev-list", "--count", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip())
+        remote_sha = subprocess.run(
+            ["git", "--git-dir", str(self.remote), "rev-parse", f"refs/heads/{self.run['branch']}"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+        self.assertEqual(published["github_commit_sha"], remote_sha)
+        self.assertEqual(3, gh.call_count)
+        commit_message = subprocess.run(
+            ["git", "-C", str(self.worktree), "log", "-1", "--format=%B"],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        self.assertIn(
+            "Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>",
+            commit_message,
+        )
+
+    def test_refuses_to_publish_unaccepted_or_failed_runs(self):
+        self.store.set_review_status(self.run["id"], "pending")
+        with self.assertRaisesRegex(AppError, "accepted"):
+            self.runner.publish_accepted_fix(self.run["id"])
+
+        self.store.set_review_status(self.run["id"], "accepted")
+        failed = self.store.create_run("BS-13", "Failed verification", "github-copilot")
+        self.store.transition(failed["id"], "running", worktree="/tmp/BS-13")
+        self.store.transition(failed["id"], "failed", exit_code=1)
+        self.store.set_review_status(failed["id"], "accepted")
+        with self.assertRaisesRegex(AppError, "passing focused verification"):
+            self.runner.publish_accepted_fix(failed["id"])
+
+    def test_jenkins_can_run_only_the_published_commit(self):
+        jenkins = Mock()
+        jenkins.trigger_branch_build.return_value = "https://jenkins.example/queue/item/42/"
+        self.runner.jenkins = jenkins
+        with self.assertRaisesRegex(AppError, "publish the fix"):
+            self.runner.trigger_jenkins_build(self.run["id"])
+
+        self.store.set_github_publication(
+            self.run["id"],
+            "a" * 40,
+            "https://github.com/example/repo/pull/42",
+            0,
+        )
+        queued = self.runner.trigger_jenkins_build(self.run["id"])
+        self.assertEqual("queued", queued["jenkins_status"])
+        self.assertEqual("a" * 40, queued["jenkins_commit_sha"])
+        jenkins.trigger_branch_build.assert_called_once_with(self.run["branch"])
+        with self.assertRaisesRegex(AppError, "active Jenkins build"):
+            self.runner.request_revision(self.run["id"], "Wait for the build.")
+
+        with self.assertRaisesRegex(AppError, "already queued or running"):
+            self.runner.trigger_jenkins_build(self.run["id"])
+
+    def test_jenkins_status_refresh_persists_result_and_build_link(self):
+        jenkins = Mock()
+        jenkins.trigger_branch_build.return_value = "https://jenkins.example/queue/item/42/"
+        jenkins.refresh_build.return_value = {
+            "status": "completed",
+            "result": "SUCCESS",
+            "build_url": "https://jenkins.example/job/BS-12/17/",
+            "build_number": 17,
+        }
+        self.runner.jenkins = jenkins
+        self.store.set_github_publication(
+            self.run["id"],
+            "a" * 40,
+            "https://github.com/example/repo/pull/42",
+            0,
+        )
+        self.runner.trigger_jenkins_build(self.run["id"])
+
+        completed = self.runner.refresh_jenkins_build(self.run["id"])
+
+        self.assertEqual("completed", completed["jenkins_status"])
+        self.assertEqual("SUCCESS", completed["jenkins_result"])
+        self.assertEqual("https://jenkins.example/job/BS-12/17/", completed["jenkins_build_url"])
+        self.assertEqual(17, completed["jenkins_build_number"])
 
 
 class RevisionWorkflowTests(unittest.TestCase):
