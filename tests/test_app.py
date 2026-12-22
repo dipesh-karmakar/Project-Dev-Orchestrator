@@ -11,20 +11,24 @@
 # @license   GPL3
 
 import io
+import http.client
 import json
 import os
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from dataclasses import replace
 from email.message import Message
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.error import HTTPError
 from unittest.mock import MagicMock, Mock, patch
 
 from app import (
     AGENTS,
+    AccountManager,
     AgentRunner,
     AppError,
     Config,
@@ -34,6 +38,8 @@ from app import (
     RunStore,
     adf_to_text,
     make_handler,
+    clear_keyring_service,
+    credential_service,
     normalize_jenkins_base_url,
     normalize_jira_base_url,
     normalize_jira_project_key,
@@ -1091,6 +1097,12 @@ class JenkinsConfigTests(unittest.TestCase):
 
 
 class HttpResponseTests(unittest.TestCase):
+    def account_manager(self, orchestrator):
+        accounts = Mock()
+        accounts.session.return_value = ("user-id", "user@example.com")
+        accounts.profile.return_value = orchestrator
+        return accounts
+
     def test_ignores_client_disconnect_while_sending_json(self):
         handler_type = make_handler(None, Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
@@ -1112,7 +1124,7 @@ class HttpResponseTests(unittest.TestCase):
             "id": run_id,
             "status": "awaiting_approval",
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = f"/api/runs/{run_id}/revise"
         handler.headers = Message()
@@ -1137,7 +1149,7 @@ class HttpResponseTests(unittest.TestCase):
     def test_repository_config_endpoint_saves_the_local_path(self):
         orchestrator = Mock()
         orchestrator.set_source_repo_path.return_value = Path("/tmp/local-checkout")
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = "/api/config/repository"
         handler.headers = Message()
@@ -1164,7 +1176,7 @@ class HttpResponseTests(unittest.TestCase):
             "jiraBaseUrl": "https://example.atlassian.net",
             "jiraTokenConfigured": True,
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = "/api/config/jira"
         handler.headers = Message()
@@ -1206,7 +1218,7 @@ class HttpResponseTests(unittest.TestCase):
             "jenkinsConfigured": False,
             "jenkinsTokenConfigured": True,
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = "/api/config/jenkins"
         handler.headers = Message()
@@ -1249,7 +1261,7 @@ class HttpResponseTests(unittest.TestCase):
             "status": "completed",
             "review_status": "accepted",
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = f"/api/runs/{run_id}/review"
         handler.headers = Message()
@@ -1280,7 +1292,7 @@ class HttpResponseTests(unittest.TestCase):
             ],
             "comment_id": "12345",
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = f"/api/runs/{run_id}/upload"
         handler.headers = Message()
@@ -1304,7 +1316,7 @@ class HttpResponseTests(unittest.TestCase):
             "id": run_id,
             "github_commit_sha": "a" * 40,
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = f"/api/runs/{run_id}/publish"
         handler.headers = Message()
@@ -1328,7 +1340,7 @@ class HttpResponseTests(unittest.TestCase):
             "id": run_id,
             "github_pr_url": "https://github.com/example/repo/pull/42",
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = f"/api/runs/{run_id}/pull-request"
         handler.headers = Message()
@@ -1352,7 +1364,7 @@ class HttpResponseTests(unittest.TestCase):
             "id": run_id,
             "jenkins_status": "queued",
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = f"/api/runs/{run_id}/jenkins"
         handler.headers = Message()
@@ -1377,7 +1389,7 @@ class HttpResponseTests(unittest.TestCase):
             "branch": "release",
             "status": "queued",
         }
-        handler_type = make_handler(orchestrator, Path("/tmp/web"), 8765)
+        handler_type = make_handler(self.account_manager(orchestrator), Path("/tmp/web"), 8765)
         handler = object.__new__(handler_type)
         handler.path = "/api/jenkins/builds"
         body = json.dumps({"target": "branch", "branch": "release"}).encode("utf-8")
@@ -1396,6 +1408,280 @@ class HttpResponseTests(unittest.TestCase):
         orchestrator.trigger_manual_jenkins_build.assert_called_once_with("branch", "release")
         handler.send_response.assert_called_once_with(202)
         self.assertIn(b'"status": "queued"', handler.wfile.getvalue())
+
+
+class AccountTests(unittest.TestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        root = Path(self.temp_dir.name)
+        self.config = Config(
+            jira_base_url="https://existing.atlassian.net",
+            jira_project_key="OLD",
+            jira_email="old@example.com",
+            repo_path=root,
+            base_ref="HEAD",
+            state_dir=root / "state",
+            worktree_dir=root / "worktrees",
+            host="127.0.0.1",
+            port=8765,
+        )
+        self.accounts = AccountManager(self.config)
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+        self.port = self.server.server_address[1]
+        self.server.RequestHandlerClass = make_handler(
+            self.accounts, Path(__file__).resolve().parents[1] / "web", self.port
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+        self.temp_dir.cleanup()
+
+    def request(self, method, path, body=None, cookie=None, origin=True):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        headers = {}
+        if origin:
+            headers["Origin"] = f"http://127.0.0.1:{self.port}"
+        if cookie:
+            headers["Cookie"] = cookie
+        if body is not None:
+            body = json.dumps(body)
+            headers["Content-Type"] = "application/json"
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        result = response.status, dict(response.getheaders()), json.loads(response.read())
+        connection.close()
+        return result
+
+    def register(self, email):
+        status, headers, body = self.request(
+            "POST", "/api/auth/register",
+            {"email": email, "password": "example-password"},
+        )
+        self.assertEqual(201, status)
+        self.assertIn("HttpOnly", headers["Set-Cookie"])
+        self.assertIn("SameSite=Strict", headers["Set-Cookie"])
+        return headers["Set-Cookie"].split(";", 1)[0], body
+
+    def test_registration_login_and_logout_protect_apis(self):
+        self.assertEqual(401, self.request("GET", "/api/health")[0])
+        self.assertEqual(
+            401, self.request("POST", "/api/config/repository", {"path": "/tmp"})[0]
+        )
+        self.assertEqual(
+            403,
+            self.request("POST", "/api/auth/register", {}, origin=False)[0],
+        )
+        cookie, body = self.register("Person@Example.com")
+        self.assertEqual("person@example.com", body["email"])
+        self.assertEqual(200, self.request("GET", "/api/health", cookie=cookie)[0])
+        self.assertEqual(
+            409,
+            self.request(
+                "POST", "/api/auth/register",
+                {"email": "person@example.com", "password": "example-password"},
+            )[0],
+        )
+        self.assertEqual(
+            401,
+            self.request(
+                "POST", "/api/auth/login",
+                {"email": "person@example.com", "password": "incorrect"},
+            )[0],
+        )
+        self.assertEqual(
+            400,
+            self.request(
+                "POST", "/api/auth/register",
+                {"email": "new@example.com", "password": "short"},
+            )[0],
+        )
+        self.assertEqual(200, self.request("POST", "/api/auth/logout", cookie=cookie)[0])
+        self.assertEqual(401, self.request("GET", "/api/health", cookie=cookie)[0])
+        status, headers, _ = self.request(
+            "POST", "/api/auth/login",
+            {"email": "person@example.com", "password": "example-password"},
+        )
+        self.assertEqual(200, status)
+        self.assertEqual(200, self.request("GET", "/api/health", cookie=headers["Set-Cookie"].split(";", 1)[0])[0])
+        with sqlite3.connect(self.accounts.database_path) as connection:
+            salt, password_hash = connection.execute(
+                "SELECT salt, password_hash FROM accounts"
+            ).fetchone()
+        self.assertNotIn(b"example-password", salt + password_hash)
+        self.assertEqual(0o600, self.accounts.database_path.stat().st_mode & 0o777)
+        self.assertEqual("person@example.com", AccountManager(self.config).login(
+            "person@example.com", "example-password"
+        )[1])
+
+    def test_profiles_isolate_settings_runs_and_keyring_names(self):
+        legacy = RunStore(self.config.state_dir / "runs.sqlite3")
+        legacy.set_setting("test_setting", "legacy")
+        first_cookie, _ = self.register("first@example.com")
+        second_cookie, _ = self.register("second@example.com")
+        first = self.accounts.session(first_cookie.split("=", 1)[1])[0]
+        second = self.accounts.session(second_cookie.split("=", 1)[1])[0]
+        first_profile = self.accounts.profile(first)
+        second_profile = self.accounts.profile(second)
+        first_profile.store.set_setting("test_setting", "private")
+        run = first_profile.store.create_run("BS-1", "Example", "github-copilot")
+        self.assertIsNone(second_profile.store.get_setting("test_setting"))
+        self.assertNotEqual(first_profile.config.worktree_dir, second_profile.config.worktree_dir)
+        self.assertNotEqual(
+            credential_service(first_profile.config, "jira"),
+            credential_service(second_profile.config, "jira"),
+        )
+        self.assertEqual("", first_profile.config.jira_base_url)
+        self.assertEqual(404, self.request("GET", f"/api/runs/{run['id']}", cookie=second_cookie)[0])
+        self.assertEqual([], self.request("GET", "/api/runs", cookie=second_cookie)[2]["runs"])
+        self.assertEqual(1, len(self.request("GET", "/api/runs", cookie=first_cookie)[2]["runs"]))
+        self.assertEqual("legacy", legacy.get_setting("test_setting"))
+
+    def test_profile_credentials_use_separate_keyring_services(self):
+        first_id, _ = self.accounts.register("first@example.com", "example-password")
+        second_id, _ = self.accounts.register("second@example.com", "example-password")
+        with (
+            patch.object(JiraClient, "validate_credentials"),
+            patch.object(JenkinsClient, "validate_credentials"),
+            patch("app.store_keyring_secret") as store_secret,
+        ):
+            for user_id in (first_id, second_id):
+                profile = self.accounts.profile(user_id)
+                profile.set_jira_configuration(
+                    "https://example.atlassian.net", "jira-token", "TEST", "jira@example.com"
+                )
+                profile.set_jenkins_configuration(
+                    "https://jenkins.example", "", "builder",
+                    "jenkins-token", "job/normal", "build-token",
+                )
+        services = [call.args[0] for call in store_secret.call_args_list]
+        self.assertEqual(6, len(set(services)))
+        self.assertTrue(all(first_id in name for name in services[:3]))
+        self.assertTrue(all(second_id in name for name in services[3:]))
+
+    def test_session_expires_and_is_not_preserved_after_restart(self):
+        user_id, email = self.accounts.register("first@example.com", "example-password")
+        token = self.accounts.new_session(user_id, email)
+        self.assertEqual((user_id, email), self.accounts.session(token))
+        self.assertIsNone(AccountManager(self.config).session(token))
+        with patch("app.time.monotonic", return_value=10**12):
+            self.assertIsNone(self.accounts.session(token))
+
+    def test_reset_clears_only_current_profile_and_preserves_run_history(self):
+        first_cookie, _ = self.register("first@example.com")
+        second_cookie, _ = self.register("second@example.com")
+        first = self.accounts.session(first_cookie.split("=", 1)[1])[0]
+        second = self.accounts.session(second_cookie.split("=", 1)[1])[0]
+        profile = self.accounts.profile(first)
+        other = self.accounts.profile(second)
+        repository = Path(self.temp_dir.name) / "repo"
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        profile.set_source_repo_path(str(repository))
+        other.set_source_repo_path(str(repository))
+        with (
+            patch.object(JiraClient, "validate_credentials"),
+            patch.object(JenkinsClient, "validate_credentials"),
+            patch("app.store_keyring_secret"),
+        ):
+            profile.set_jira_configuration(
+                "https://example.atlassian.net", "jira-token", "TEST", "jira@example.com"
+            )
+            profile.set_jenkins_configuration(
+                "https://jenkins.example", "", "builder",
+                "jenkins-token", "job/normal", "build-token",
+            )
+        run = profile.store.create_run("BS-1", "Example", "github-copilot")
+        profile.store.transition(run["id"], "failed")
+
+        with patch("app.clear_keyring_service") as clear:
+            status, _, body = self.request("POST", "/api/config/reset", cookie=first_cookie)
+
+        self.assertEqual((200, {"status": "reset"}), (status, body))
+        self.assertEqual(
+            {
+                f"project-dev-orchestrator-{first}",
+                f"project-dev-orchestrator-jenkins-{first}",
+                f"project-dev-orchestrator-jenkins-build-{first}",
+            },
+            {call.args[0] for call in clear.call_args_list},
+        )
+        health = self.request("GET", "/api/health", cookie=first_cookie)[2]
+        self.assertEqual({"repository": False, "jira": False, "jenkins": False}, health["verifiedSetup"])
+        self.assertEqual("", health["sourceRepoPath"])
+        self.assertEqual("", health["jiraBaseUrl"])
+        self.assertEqual("", health["jenkinsUrl"])
+        self.assertEqual(str(repository.resolve()), profile.store.get_run(run["id"])["source_repo_path"])
+        self.assertTrue(self.request("GET", "/api/health", cookie=second_cookie)[2]["verifiedSetup"]["repository"])
+        restarted = AccountManager(self.config).profile(first)
+        self.assertFalse(any(restarted.verified_setup().values()))
+        self.assertEqual("", restarted.config.jira_base_url)
+        restarted.set_source_repo_path(str(repository))
+        self.assertTrue(AccountManager(self.config).profile(first).verified_setup()["repository"])
+
+    def test_reset_blocks_active_work_and_reports_keyring_failure(self):
+        cookie, _ = self.register("first@example.com")
+        user_id = self.accounts.session(cookie.split("=", 1)[1])[0]
+        profile = self.accounts.profile(user_id)
+        run = profile.store.create_run("BS-1", "Example", "github-copilot")
+        with patch("app.clear_keyring_service") as clear:
+            self.assertEqual(409, self.request("POST", "/api/config/reset", cookie=cookie)[0])
+            clear.assert_not_called()
+            profile.store.transition(run["id"], "failed")
+            profile.store.create_manual_jenkins_build("pipeline", "", "http://localhost/queue/1")
+            self.assertEqual(409, self.request("POST", "/api/config/reset", cookie=cookie)[0])
+            clear.assert_not_called()
+
+    def test_reset_failure_keeps_settings_and_reports_possible_partial_removal(self):
+        cookie, _ = self.register("first@example.com")
+        user_id = self.accounts.session(cookie.split("=", 1)[1])[0]
+        profile = self.accounts.profile(user_id)
+        repository = Path(self.temp_dir.name) / "repo"
+        subprocess.run(["git", "init", "-q", str(repository)], check=True)
+        profile.set_source_repo_path(str(repository))
+        with patch("app.clear_keyring_service", side_effect=[None, AppError("Keyring locked.", 503)]):
+            status, _, result = self.request("POST", "/api/config/reset", cookie=cookie)
+        self.assertEqual(503, status)
+        self.assertIn("already have been removed", result["error"])
+        self.assertTrue(profile.verified_setup()["repository"])
+        self.assertEqual(401, self.request("POST", "/api/config/reset")[0])
+
+
+class KeyringResetTests(unittest.TestCase):
+    def test_clears_and_verifies_only_the_requested_service(self):
+        found = Mock(returncode=0, stdout="secret entry", stderr="")
+        cleared = Mock(returncode=0, stdout="", stderr="")
+        empty = Mock(returncode=0, stdout="", stderr="")
+        with (
+            patch("app.shutil.which", return_value="/usr/bin/secret-tool"),
+            patch("app.subprocess.run", side_effect=[found, cleared, empty]) as run,
+        ):
+            clear_keyring_service("profile-specific-service")
+        self.assertEqual(
+            [
+                ["/usr/bin/secret-tool", "search", "--all", "--unlock", "service", "profile-specific-service"],
+                ["/usr/bin/secret-tool", "clear", "service", "profile-specific-service"],
+                ["/usr/bin/secret-tool", "search", "--all", "--unlock", "service", "profile-specific-service"],
+            ],
+            [call.args[0] for call in run.call_args_list],
+        )
+
+    def test_missing_entries_are_idempotent_and_keyring_errors_are_reported(self):
+        empty = Mock(returncode=0, stdout="", stderr="")
+        with (
+            patch("app.shutil.which", return_value="/usr/bin/secret-tool"),
+            patch("app.subprocess.run", return_value=empty) as run,
+        ):
+            clear_keyring_service("profile-specific-service")
+            self.assertEqual(1, run.call_count)
+        with (
+            patch("app.shutil.which", return_value="/usr/bin/secret-tool"),
+            patch("app.subprocess.run", return_value=Mock(returncode=1, stdout="", stderr="locked")),
+            self.assertRaisesRegex(AppError, "keyring"),
+        ):
+            clear_keyring_service("profile-specific-service")
 
 
 class RunStoreTests(unittest.TestCase):

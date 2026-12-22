@@ -85,11 +85,12 @@ tabs.
   and link.
 - The dashboard binds to `127.0.0.1`; it does not expose a network listener.
 
-This is an early prototype, not a production service. It has no user accounts,
-multi-user authorization, general Jira issue editing/comments, automated
-webhooks, or cleanup UI for old worktrees. Jira artifact uploads are limited to
-the explicit post-acceptance action described above. Run it only on a trusted
-local machine.
+This is an early prototype, not a production service. Accounts provide separate
+application profiles, not an OS security boundary: anyone with access to the
+local app can register, and all agents run with the same OS user's permissions.
+Repositories and external Jira, GitHub, and Jenkins resources can still be
+shared. Run it only on a trusted local machine. There is no password recovery,
+general Jira issue editing/comments, automated webhook, or worktree cleanup UI.
 
 ## Requirements
 
@@ -105,34 +106,18 @@ local machine.
 
 ## Configure
 
-Set these variables in the same terminal session that you use to start the
-dashboard:
+Each account sets its repository, Jira and Jenkins details through **Project
+configuration**. These settings and keyring tokens are separate for each
+account; process-level Jira, Jenkins and source-repository environment values
+are not used as profile defaults. Optional server settings include:
 
 ```sh
-export JIRA_BASE_URL="https://dipeshkarmakar.atlassian.net"
-export JIRA_PROJECT_KEY="BS"
-export JIRA_EMAIL="your-jira-account@example.com"
-export SOURCE_REPO_PATH="/absolute/path/to/TestRepoBubbleSort"
 export SOURCE_BASE_REF="main"
-export JENKINS_URL="https://jenkins.example.com"
-export JENKINS_PIPELINE_JOB_PATH="job/folder/job/base-pipeline"
-export JENKINS_MULTIBRANCH_JOB_PATH="job/folder/job/TestRepoBubbleSort"
-export JENKINS_USERNAME="your-jenkins-user"
 ```
 
-`JIRA_BASE_URL` is the site root; do not add `/jira/`. `JIRA_PROJECT_KEY` is
-the project key (`BS`), not an issue key such as `BS-1`. `SOURCE_REPO_PATH`
-is the initial local Git checkout, not this orchestrator directory. It can
-instead be entered in the dashboard's **Source repository** field. The
-dashboard verifies the path and saves it in the local run-state database;
-that saved value overrides the environment variable on later launches.
-Existing runs retain the repository path recorded when they were assigned.
-For the original checkout used during development, the path is
-`/home/basilisk/Project_Test_Repo_BubbleSort/TestRepoBubbleSort`; replace it
-with the path on your machine if the checkout is elsewhere.
-The dashboard's **Jira site URL** field can change the site at runtime after
-verifying access. That selection is saved in the local run-state database and
-overrides `JIRA_BASE_URL` on later launches.
+Use the Jira site root without `/jira/`, and enter the project key (such as
+`BS`), not an issue key. Existing runs retain the repository path recorded
+when assigned.
 
 The app reads settings from its process environment; it does not load a `.env`
 file automatically. If you keep settings in a shell-compatible `.env` file,
@@ -151,21 +136,8 @@ written to the repository or run logs. Install the helper on Ubuntu/Debian:
 sudo apt install libsecret-tools
 ```
 
-Store a Jira API token (not your Jira password) interactively, without putting
-it in shell history. First set `JIRA_EMAIL` in this terminal to the email
-address used to sign in to Jira. The keyring account must match `JIRA_EMAIL`;
-the command uses the variable rather than hard-coding a personal email in this
-public repository:
-
-```sh
-read -rsp "Jira API token: " JIRA_TOKEN
-printf '\n'
-printf '%s' "$JIRA_TOKEN" | secret-tool store \
-  --label="LoopRunner Jira token" \
-  service project-dev-orchestrator \
-  account "$JIRA_EMAIL"
-unset JIRA_TOKEN
-```
+Enter a Jira API token (not your Jira password) in your account's configuration
+page; the app verifies it and stores it in that account's keyring namespace.
 
 The token needs permission to browse the configured Jira project, create
 attachments, and add comments. The app uses Jira REST API v3 with HTTP Basic
@@ -180,10 +152,7 @@ choose **Verify & Save**. The app validates the token before saving the URL and
 project key locally and the token to the OS keyring; the token is never stored
 in SQLite, browser storage, logs, or the
 configuration response. Leave the token field blank to use the existing
-keyring token. Saved Jira email and project key override environment values.
-Replacing a token through the UI takes effect immediately; a manual keyring
-replacement requires restarting the dashboard because the Jira client caches
-the current token.
+keyring token. Replacing a token through the UI takes effect immediately.
 
 Use the **Jenkins connection** card to enter
 the URL, normal job path, optional multibranch job path, username, API token, and,
@@ -196,34 +165,20 @@ account has build permission. The URL, job paths, and username are stored in
 the local settings database, while tokens are stored only in the OS keyring.
 The job build token is scoped to the Jenkins URL and normal job path. Leave
 token fields blank to use the existing keyring tokens. The job build token is
-visible while entering it but is not displayed again after saving. Values saved in the
-UI override the corresponding Jenkins environment variables on future launches.
+visible while entering it but is not displayed again after saving.
 
 The normal build supports Pipeline and freestyle jobs. When a job build token
 is configured, LoopRunner sends a POST to the job's `/build?token=...` endpoint;
 Jenkins or proxy access logs may record that URL. Use HTTPS for remote Jenkins
 servers and avoid sharing or logging the token.
 
-`JENKINS_PIPELINE_JOB_PATH` is the normal job path, and
-`JENKINS_MULTIBRANCH_JOB_PATH` is the multibranch job path, each as Jenkins
-segments, for example
+Enter the normal and multibranch job paths as Jenkins segments, for example
 `job/folder/job/TestRepoBubbleSort`; do not include the branch segment. The app
 uses the regular Pipeline job for the base build. For a selected branch, it
 targets the corresponding multibranch child job and safely URL-encodes `/`;
 Jenkins must have discovered that branch. Use an HTTPS Jenkins URL; HTTP is
-accepted only for localhost. As an alternative to the UI, store a Jenkins API
-token interactively in the OS keyring under the username configured in
-`JENKINS_USERNAME`:
-
-```sh
-read -rsp "Jenkins API token: " JENKINS_TOKEN
-printf '\n'
-printf '%s' "$JENKINS_TOKEN" | secret-tool store \
-  --label="LoopRunner Jenkins token" \
-  service project-dev-orchestrator-jenkins \
-  account "$JENKINS_USERNAME"
-unset JENKINS_TOKEN
-```
+accepted only for localhost. Store the Jenkins API token using the account's
+configuration page.
 
 Authenticate GitHub CLI with `gh auth login`, then configure Git to use that
 authentication for pushes with `gh auth setup-git`. Git pushes the accepted
@@ -243,13 +198,20 @@ cd /home/basilisk/Project-Dev-Orchestrator
 python3 app.py
 ```
 
-Open <http://127.0.0.1:8765>. In **Project configuration**, enter the absolute
+Open <http://127.0.0.1:8765>, create an account with an email and password,
+and sign in. Email addresses are not verified; passwords must contain at least
+eight characters. Sessions expire after 12 hours or when the server restarts.
+There is no password recovery. In **Project configuration**, enter the absolute
 path to the local Git checkout in **Source repository** and select
 **Verify & Save**. Next verify and save the Jira connection, then the Jenkins
 connection with a normal job path. Each section unlocks after the previous
-one succeeds. Environment-provided settings must also be verified and saved
-through this page. Once configuration is complete, the form locks; select
+one succeeds. Once configuration is complete, the form locks; select
 **Edit configuration** to change it and **Done editing** to lock it again.
+**Reset configuration** removes the current account's repository, Jira and
+Jenkins settings and saved integration tokens, returning setup to step 01. It
+preserves the account, run history, worktrees, branches and other accounts.
+Finish or cancel active runs and Jenkins builds before resetting. If keyring
+removal fails, some tokens may already be gone; unlock the keyring and retry.
 Successful configuration changes require a new issue search.
 In **Issue tracking**, enter a JQL expression and select **Search issues**.
 A successful search, including one with no results, enables the remaining
@@ -269,10 +231,13 @@ details** to return to the patch and logs. The PR title and body identify and
 link the Jira issue, allowing Jira/GitHub development integrations to
 associate it.
 
-Runtime state and logs are stored outside the source repository under
-`~/.local/state/project-dev-orchestrator/runs.sqlite3`. Worktrees are stored
-under `~/.local/share/project-dev-orchestrator/worktrees/`. Configure
-`ORCHESTRATOR_STATE_DIR` and `ORCHESTRATOR_WORKTREE_DIR` to change these paths.
+Account records are stored in `~/.local/state/project-dev-orchestrator/accounts.sqlite3`;
+each profile's state and logs are stored under its own `users/<account-id>/`
+directory there, and worktrees under its own directory in
+`~/.local/share/project-dev-orchestrator/worktrees/`. Previous shared
+`runs.sqlite3` data is left untouched and is not automatically imported.
+Configure `ORCHESTRATOR_STATE_DIR` and `ORCHESTRATOR_WORKTREE_DIR` to change
+these paths.
 
 ## Validate
 

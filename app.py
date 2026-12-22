@@ -18,10 +18,13 @@ from __future__ import annotations
 
 import base64
 import difflib
+import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -33,6 +36,7 @@ from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.cookies import CookieError, SimpleCookie
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -74,6 +78,10 @@ class AppError(Exception):
 JIRA_KEYRING_SERVICE = "project-dev-orchestrator"
 JENKINS_KEYRING_SERVICE = "project-dev-orchestrator-jenkins"
 JENKINS_BUILD_KEYRING_SERVICE = "project-dev-orchestrator-jenkins-build"
+
+
+def credential_service(config: Config, service: str) -> str:
+    return f"{service}-{config.credential_namespace}" if config.credential_namespace else service
 
 
 def normalize_api_token(value: Any, service_name: str) -> str | None:
@@ -118,6 +126,36 @@ def store_keyring_secret(service: str, account: str, token: str, label: str) -> 
             "The OS keyring did not save the API token. Check that the keyring is unlocked.",
             503,
         )
+
+
+def clear_keyring_service(service: str) -> None:
+    secret_tool = shutil.which("secret-tool")
+    if secret_tool is None:
+        raise AppError("Cannot reset configuration: the OS keyring helper is missing.", 503)
+
+    def search() -> bool:
+        try:
+            result = subprocess.run(
+                [secret_tool, "search", "--all", "--unlock", "service", service],
+                capture_output=True, text=True, check=False, timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AppError("Could not access the OS keyring during reset.", 503) from exc
+        if result.returncode != 0 or result.stderr:
+            raise AppError("Could not access the OS keyring during reset.", 503)
+        return bool(result.stdout.strip())
+
+    if not search():
+        return
+    try:
+        result = subprocess.run(
+            [secret_tool, "clear", "service", service],
+            capture_output=True, text=True, check=False, timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AppError("Could not remove saved credentials from the OS keyring.", 503) from exc
+    if result.returncode != 0 or search():
+        raise AppError("Could not remove saved credentials from the OS keyring.", 503)
 
 
 def normalize_jira_base_url(value: str) -> str:
@@ -285,6 +323,7 @@ class Config:
     jenkins_pipeline_job_path: str = ""
     jenkins_username: str = ""
     jenkins_build_token_configured: bool = False
+    credential_namespace: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -401,7 +440,7 @@ class JiraClient:
                         secret_tool,
                         "lookup",
                         "service",
-                        JIRA_KEYRING_SERVICE,
+                        credential_service(self.config, JIRA_KEYRING_SERVICE),
                         "account",
                         self.config.jira_email,
                     ],
@@ -865,7 +904,7 @@ class JenkinsClient:
                     secret_tool,
                     "lookup",
                     "service",
-                    JENKINS_BUILD_KEYRING_SERVICE,
+                    credential_service(self.config, JENKINS_BUILD_KEYRING_SERVICE),
                     "account",
                     self._build_token_account(),
                 ],
@@ -924,7 +963,7 @@ class JenkinsClient:
                         secret_tool,
                         "lookup",
                         "service",
-                        JENKINS_KEYRING_SERVICE,
+                        credential_service(self.config, JENKINS_KEYRING_SERVICE),
                         "account",
                         self.config.jenkins_username,
                     ],
@@ -1813,6 +1852,24 @@ class RunStore:
             connection.execute(
                 "UPDATE runs SET source_repo_path = ? WHERE source_repo_path = ''",
                 (source_repo_path,),
+            )
+
+    def reset_configuration(self, source_repo_path: str) -> None:
+        keys = (
+            "source_repo_path", "jira_base_url", "jira_project_key", "jira_email",
+            "jenkins_url", "jenkins_job_path", "jenkins_pipeline_job_path",
+            "jenkins_username", "jenkins_build_token_job",
+        )
+        with closing(self._connect()) as connection, connection:
+            if source_repo_path:
+                connection.execute(
+                    "UPDATE runs SET source_repo_path = ? WHERE source_repo_path = ''",
+                    (source_repo_path,),
+                )
+            connection.executemany("DELETE FROM settings WHERE key = ?", [(key,) for key in keys])
+            connection.execute(
+                "INSERT INTO settings (key, value) VALUES ('configuration_reset', '1') "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
             )
 
     def has_active_runs(self) -> bool:
@@ -3418,6 +3475,14 @@ class AgentRunner:
 class Orchestrator:
     def __init__(self, config: Config) -> None:
         self.store = RunStore(config.state_dir / "runs.sqlite3")
+        if self.store.get_setting("configuration_reset") == "1":
+            config = replace(
+                config, jira_base_url="", jira_project_key="", jira_email="",
+                repo_path=Path(__file__).resolve().parent / "__set_SOURCE_REPO_PATH__",
+                jenkins_url="", jenkins_multibranch_job_path="",
+                jenkins_pipeline_job_path="", jenkins_username="",
+                jenkins_build_token_configured=False,
+            )
         saved_base_url = self.store.get_setting("jira_base_url")
         if saved_base_url is not None:
             config = replace(config, jira_base_url=normalize_jira_base_url(saved_base_url))
@@ -3539,7 +3604,7 @@ class Orchestrator:
             jira.validate_credentials(api_token=api_token)
             if api_token is not None:
                 store_keyring_secret(
-                    JIRA_KEYRING_SERVICE,
+                    credential_service(config, JIRA_KEYRING_SERVICE),
                     config.jira_email,
                     api_token,
                     "LoopRunner Jira token",
@@ -3609,7 +3674,7 @@ class Orchestrator:
             jenkins.validate_credentials(api_token=api_token)
             if api_token is not None:
                 store_keyring_secret(
-                    JENKINS_KEYRING_SERVICE,
+                    credential_service(config, JENKINS_KEYRING_SERVICE),
                     username,
                     api_token,
                     "LoopRunner Jenkins token",
@@ -3617,7 +3682,7 @@ class Orchestrator:
                 jenkins._token = api_token
             if build_token is not None:
                 store_keyring_secret(
-                    JENKINS_BUILD_KEYRING_SERVICE,
+                    credential_service(config, JENKINS_BUILD_KEYRING_SERVICE),
                     build_token_job,
                     build_token,
                     "LoopRunner Jenkins build token",
@@ -3715,6 +3780,47 @@ class Orchestrator:
             self.runner.config = config
         return repo_path
 
+    def reset_configuration(self) -> None:
+        with self._jira_config_lock, self.runner._lock:
+            if self.store.has_active_runs() or self.store.has_active_jenkins_builds():
+                raise AppError(
+                    "Finish or cancel active runs and Jenkins builds before resetting configuration.",
+                    409,
+                )
+            if not self.config.credential_namespace:
+                raise AppError("Cannot reset credentials without an account profile.", 500)
+            for service in (JIRA_KEYRING_SERVICE, JENKINS_KEYRING_SERVICE, JENKINS_BUILD_KEYRING_SERVICE):
+                try:
+                    clear_keyring_service(credential_service(self.config, service))
+                except AppError as exc:
+                    raise AppError(
+                        f"{exc} Some credentials may already have been removed; retry the reset.",
+                        exc.status,
+                    ) from exc
+            source_repo_path = (
+                str(self.config.repo_path)
+                if self.config.repo_path.name != "__set_SOURCE_REPO_PATH__" else ""
+            )
+            try:
+                self.store.reset_configuration(source_repo_path)
+            except sqlite3.Error as exc:
+                raise AppError(
+                    "Could not reset settings after removing credentials; retry the reset.", 500
+                ) from exc
+            config = replace(
+                self.config, jira_base_url="", jira_project_key="", jira_email="",
+                repo_path=Path(__file__).resolve().parent / "__set_SOURCE_REPO_PATH__",
+                jenkins_url="", jenkins_multibranch_job_path="",
+                jenkins_pipeline_job_path="", jenkins_username="",
+                jenkins_build_token_configured=False,
+            )
+            self.config = config
+            self.jira = JiraClient(config)
+            self.jenkins = JenkinsClient(config)
+            self.runner.config = config
+            self.runner.jira = self.jira
+            self.runner.jenkins = self.jenkins
+
     def verified_setup(self) -> dict[str, bool]:
         repo = self.store.get_setting("source_repo_path")
         jira = [self.store.get_setting(key) for key in
@@ -3752,11 +3858,140 @@ class Orchestrator:
             )
 
 
-def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[BaseHTTPRequestHandler]:
+class AccountManager:
+    SESSION_SECONDS = 12 * 60 * 60
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.database_path = config.state_dir / "accounts.sqlite3"
+        self.database_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with closing(sqlite3.connect(self.database_path)) as connection, connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS accounts (
+                    id TEXT PRIMARY KEY, email TEXT NOT NULL UNIQUE,
+                    password_scheme TEXT NOT NULL, salt BLOB NOT NULL, password_hash BLOB NOT NULL
+                )"""
+            )
+        os.chmod(self.database_path, 0o600)
+        self._lock = threading.Lock()
+        self._sessions: dict[str, tuple[str, str, float]] = {}
+        self._attempts: list[float] = []
+        self._profiles: dict[str, Orchestrator] = {}
+
+    @staticmethod
+    def _email(value: Any) -> str:
+        if not isinstance(value, str) or len(value) > 255:
+            raise AppError("Enter a valid email address.")
+        email = value.strip().lower()
+        if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", email):
+            raise AppError("Enter a valid email address.")
+        return email
+
+    @staticmethod
+    def _password(value: Any, *, creating: bool = False) -> bytes:
+        if not isinstance(value, str):
+            raise AppError("Enter a password.")
+        try:
+            password = value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise AppError("Enter a valid password.") from exc
+        if not password or len(password) > 1024 or (creating and len(value) < 8):
+            raise AppError("Password must contain at least 8 characters and at most 1024 bytes.")
+        return password
+
+    @staticmethod
+    def _hash(password: bytes, salt: bytes) -> bytes:
+        return hashlib.scrypt(password, salt=salt, n=16384, r=8, p=1, dklen=32)
+
+    def _check_attempt_limit(self) -> None:
+        now = time.monotonic()
+        with self._lock:
+            self._attempts = [attempt for attempt in self._attempts if now - attempt < 60]
+            if len(self._attempts) >= 30:
+                raise AppError("Too many sign-in or registration attempts. Try again in a minute.", 429)
+            self._attempts.append(now)
+
+    def register(self, email_value: Any, password_value: Any) -> tuple[str, str]:
+        self._check_attempt_limit()
+        email = self._email(email_value)
+        password = self._password(password_value, creating=True)
+        user_id, salt = uuid.uuid4().hex, secrets.token_bytes(16)
+        password_hash = self._hash(password, salt)
+        try:
+            with closing(sqlite3.connect(self.database_path)) as connection, connection:
+                connection.execute(
+                    "INSERT INTO accounts VALUES (?, ?, ?, ?, ?)",
+                    (user_id, email, "scrypt-16384-8-1", salt, password_hash),
+                )
+        except sqlite3.IntegrityError as exc:
+            raise AppError("An account with this email already exists.", 409) from exc
+        return user_id, email
+
+    def login(self, email_value: Any, password_value: Any) -> tuple[str, str]:
+        self._check_attempt_limit()
+        email = self._email(email_value)
+        password = self._password(password_value)
+        with closing(sqlite3.connect(self.database_path)) as connection:
+            row = connection.execute(
+                "SELECT id, password_scheme, salt, password_hash FROM accounts WHERE email = ?",
+                (email,),
+            ).fetchone()
+        if row and row[1] != "scrypt-16384-8-1":
+            raise AppError("This account uses an unsupported password format.", 500)
+        candidate = self._hash(password, row[2] if row else bytes(16))
+        if row is None or not hmac.compare_digest(candidate, row[3]):
+            raise AppError("Incorrect email or password.", 401)
+        return row[0], email
+
+    def new_session(self, user_id: str, email: str) -> str:
+        token = secrets.token_urlsafe(32)
+        now = time.monotonic()
+        with self._lock:
+            self._sessions = {
+                key: value for key, value in self._sessions.items() if value[2] > now
+            }
+            self._sessions[token] = (user_id, email, now + self.SESSION_SECONDS)
+        return token
+
+    def session(self, token: str) -> tuple[str, str] | None:
+        with self._lock:
+            session = self._sessions.get(token)
+            if session and session[2] > time.monotonic():
+                return session[0], session[1]
+            self._sessions.pop(token, None)
+            return None
+
+    def logout(self, token: str) -> None:
+        with self._lock:
+            self._sessions.pop(token, None)
+
+    def profile(self, user_id: str) -> Orchestrator:
+        with self._lock:
+            if user_id not in self._profiles:
+                state_root = self.config.state_dir / "users"
+                state_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+                worktree = self.config.worktree_dir / user_id
+                worktree.mkdir(parents=True, exist_ok=True, mode=0o700)
+                config = replace(
+                    self.config,
+                    jira_base_url="", jira_project_key="", jira_email="",
+                    repo_path=Path(__file__).resolve().parent / "__set_SOURCE_REPO_PATH__",
+                    state_dir=state_root / user_id, worktree_dir=worktree,
+                    jenkins_url="", jenkins_multibranch_job_path="",
+                    jenkins_pipeline_job_path="", jenkins_username="",
+                    jenkins_build_token_configured=False, credential_namespace=user_id,
+                )
+                self._profiles[user_id] = Orchestrator(config)
+            return self._profiles[user_id]
+
+
+def make_handler(accounts: AccountManager, web_root: Path, port: int) -> type[BaseHTTPRequestHandler]:
     class Handler(BaseHTTPRequestHandler):
         server_version = "LoopRunner/1.0.0"
 
-        def _send_json(self, data: dict[str, Any], status: int = 200) -> None:
+        def _send_json(
+            self, data: dict[str, Any], status: int = 200, cookie: str | None = None
+        ) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             try:
                 self.send_response(status)
@@ -3764,6 +3999,8 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("X-Content-Type-Options", "nosniff")
+                if cookie is not None:
+                    self.send_header("Set-Cookie", cookie)
                 self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -3799,11 +4036,34 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                 raise AppError("Request body must be a JSON object.")
             return result
 
+        def _session_token(self) -> str:
+            raw = self.headers.get("Cookie", "")
+            if len(raw) > 4096:
+                return ""
+            cookie = SimpleCookie()
+            try:
+                cookie.load(raw)
+            except CookieError:
+                return ""
+            return cookie["looprunner_session"].value if "looprunner_session" in cookie else ""
+
+        def _get_orchestrator(self) -> Orchestrator:
+            session = accounts.session(self._session_token())
+            if session is None:
+                raise AppError("Sign in to continue.", 401)
+            return accounts.profile(session[0])
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             if parsed.path.startswith("/api/"):
                 try:
                     self._check_local_request()
+                    if parsed.path == "/api/auth/session":
+                        session = accounts.session(self._session_token())
+                        self._send_json(
+                            {"authenticated": bool(session), "email": session[1] if session else ""}
+                        )
+                        return
                     self._get_api(parsed.path)
                 except AppError as exc:
                     self._send_json({"error": str(exc)}, exc.status)
@@ -3814,6 +4074,7 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
             self._serve_static(parsed.path)
 
         def _get_api(self, path: str) -> None:
+            orchestrator = self._get_orchestrator()
             if path == "/api/health":
                 self._send_json(
                     {
@@ -3876,6 +4137,33 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
             try:
                 self._check_local_request(require_origin=True)
                 parsed = urlparse(self.path)
+                if parsed.path in {"/api/auth/register", "/api/auth/login"}:
+                    data = self._read_json()
+                    if parsed.path == "/api/auth/register":
+                        user_id, email = accounts.register(data.get("email"), data.get("password"))
+                    else:
+                        user_id, email = accounts.login(data.get("email"), data.get("password"))
+                    accounts.logout(self._session_token())
+                    token = accounts.new_session(user_id, email)
+                    self._send_json(
+                        {"email": email},
+                        201 if parsed.path.endswith("/register") else 200,
+                        f"looprunner_session={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={accounts.SESSION_SECONDS}",
+                    )
+                    return
+                if parsed.path == "/api/auth/logout":
+                    accounts.logout(self._session_token())
+                    self._send_json(
+                        {"status": "signed out"}, cookie="looprunner_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+                    )
+                    return
+                orchestrator = self._get_orchestrator()
+                if parsed.path == "/api/config/reset":
+                    if self.headers.get("Content-Length", "0") not in ("0", ""):
+                        raise AppError("Reset endpoint does not accept a request body.", 400)
+                    orchestrator.reset_configuration()
+                    self._send_json({"status": "reset"})
+                    return
                 if parsed.path == "/api/config/jira":
                     data = self._read_json()
                     base_url = data.get("baseUrl")
@@ -4081,16 +4369,16 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         config = Config.from_env()
-        orchestrator = Orchestrator(config)
+        accounts = AccountManager(config)
         server = ThreadingHTTPServer(
             (config.host, config.port),
-            make_handler(orchestrator, Path(__file__).resolve().parent / "web", config.port),
+            make_handler(accounts, Path(__file__).resolve().parent / "web", config.port),
         )
     except (AppError, OSError) as exc:
         LOG.error("%s", exc)
         raise SystemExit(1) from exc
     LOG.info("Dashboard listening on http://%s:%s", config.host, config.port)
-    LOG.info("Run state is stored in %s", config.state_dir / "runs.sqlite3")
+    LOG.info("Account profiles are stored under %s", config.state_dir / "users")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -25,9 +25,33 @@
     <div>
       <h1>LoopRunner <span class="product-tagline">(Highlights the closed-loop workflow)</span></h1>
     </div>
-    <div id="connection" class="connection" role="status">Connecting…</div>
+    <div id="account-controls" class="account-controls" hidden>
+      <span id="account-email"></span>
+      <div id="connection" class="connection" role="status">Connecting…</div>
+      <button id="sign-out" class="secondary" type="button">Sign out</button>
+      <span id="account-status" role="status" aria-live="polite"></span>
+    </div>
   </header>
-  <main>
+  <main id="auth-view" class="auth-view">
+    <section class="auth-card" aria-labelledby="auth-title">
+      <h2 id="auth-title">Sign in</h2>
+      <p class="auth-intro">Sign in to your local LoopRunner account.</p>
+      <form id="auth-form" class="auth-form" hidden>
+        <label for="auth-email">Email address</label>
+        <input id="auth-email" type="email" autocomplete="username" maxlength="255" required>
+        <label for="auth-password">Password</label>
+        <input id="auth-password" type="password" autocomplete="current-password" maxlength="1024" required>
+        <div id="auth-confirm-group" class="auth-confirm" hidden>
+          <label for="auth-confirm">Confirm password</label>
+          <input id="auth-confirm" type="password" autocomplete="new-password" maxlength="1024">
+        </div>
+        <button id="auth-submit" class="primary" type="submit">Sign in</button>
+        <button id="auth-switch" class="auth-switch" type="button">Create an account</button>
+      </form>
+      <p id="auth-status" class="form-status" role="status" aria-live="polite">Checking session…</p>
+    </section>
+  </main>
+  <main id="dashboard" hidden>
     <nav class="tabs" aria-label="Dashboard sections">
       <button class="tab active" data-view="project" aria-current="page">Project configuration</button>
       <button class="tab" data-view="issues" disabled>Issue tracking</button>
@@ -40,7 +64,9 @@
           <h2>Project configuration</h2>
           <p>Choose the repository agents use and connect the Jira site for this project.</p>
         </div>
+        <button id="reset-configuration" class="secondary" type="button">Reset configuration</button>
       </div>
+      <p id="reset-configuration-status" class="form-status" role="status" aria-live="polite"></p>
       <div id="setup-complete" class="setup-complete" hidden>
         <p role="status">Configuration successful.</p>
         <button id="edit-configuration" class="secondary" type="button">Edit configuration</button>

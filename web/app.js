@@ -34,7 +34,22 @@ const state = {
   editingSetup: false,
   savingSetup: false,
   issueSearchSucceeded: false,
+  signedIn: false,
 };
+const authView = document.querySelector("#auth-view");
+const authForm = document.querySelector("#auth-form");
+const authTitle = document.querySelector("#auth-title");
+const authEmail = document.querySelector("#auth-email");
+const authPassword = document.querySelector("#auth-password");
+const authConfirm = document.querySelector("#auth-confirm");
+const authConfirmGroup = document.querySelector("#auth-confirm-group");
+const authSubmit = document.querySelector("#auth-submit");
+const authSwitch = document.querySelector("#auth-switch");
+const authStatus = document.querySelector("#auth-status");
+const accountControls = document.querySelector("#account-controls");
+const accountEmail = document.querySelector("#account-email");
+const dashboard = document.querySelector("#dashboard");
+let registering = false;
 const issueRows = document.querySelector("#issue-rows");
 const notice = document.querySelector("#notice");
 const jiraUrlForm = document.querySelector("#jira-url-form");
@@ -67,6 +82,8 @@ const jenkinsFields = document.querySelector("#jenkins-fields");
 const setupComplete = document.querySelector("#setup-complete");
 const editConfiguration = document.querySelector("#edit-configuration");
 const finishConfiguration = document.querySelector("#finish-configuration");
+const resetConfiguration = document.querySelector("#reset-configuration");
+const resetConfigurationStatus = document.querySelector("#reset-configuration-status");
 const runTabs = document.querySelector("#run-tabs");
 const runDetail = document.querySelector("#run-detail");
 const jenkinsBuildTarget = document.querySelector("#jenkins-build-target");
@@ -117,8 +134,87 @@ async function api(path, options = {}) {
     },
   });
   const body = await response.json();
+  if (response.status === 401 && state.signedIn && !path.startsWith("/api/auth/")) {
+    window.location.reload();
+  }
   if (!response.ok) throw new Error(body.error || `Request failed (${response.status}).`);
   return body;
+}
+
+function startDashboard(email) {
+  state.signedIn = true;
+  accountEmail.textContent = email;
+  authView.hidden = true;
+  accountControls.hidden = false;
+  dashboard.hidden = false;
+  void refresh();
+  window.setInterval(refresh, 3000);
+}
+
+authSwitch.addEventListener("click", () => {
+  registering = !registering;
+  authTitle.textContent = registering ? "Create account" : "Sign in";
+  authSubmit.textContent = registering ? "Create account" : "Sign in";
+  authSwitch.textContent = registering ? "Already have an account? Sign in" : "Create an account";
+  authConfirmGroup.hidden = !registering;
+  authConfirm.required = registering;
+  authPassword.minLength = registering ? 8 : 0;
+  authPassword.autocomplete = registering ? "new-password" : "current-password";
+  authPassword.value = "";
+  authConfirm.value = "";
+  authStatus.textContent = "";
+  authStatus.classList.remove("error");
+});
+
+authForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (registering && authPassword.value !== authConfirm.value) {
+    authStatus.textContent = "Passwords do not match.";
+    authStatus.classList.add("error");
+    return;
+  }
+  authSubmit.disabled = true;
+  authSwitch.disabled = true;
+  authStatus.classList.remove("error");
+  authStatus.textContent = registering ? "Creating account…" : "Signing in…";
+  try {
+    const result = await api(registering ? "/api/auth/register" : "/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email: authEmail.value.trim(), password: authPassword.value }),
+    });
+    authPassword.value = "";
+    authConfirm.value = "";
+    startDashboard(result.email);
+  } catch (error) {
+    authStatus.textContent = error.message;
+    authStatus.classList.add("error");
+  } finally {
+    authSubmit.disabled = false;
+    authSwitch.disabled = false;
+  }
+});
+
+document.querySelector("#sign-out").addEventListener("click", async () => {
+  try {
+    await api("/api/auth/logout", { method: "POST" });
+    window.location.reload();
+  } catch (error) {
+    document.querySelector("#account-status").textContent = error.message;
+  }
+});
+
+async function initializeSession() {
+  try {
+    const result = await api("/api/auth/session");
+    if (result.authenticated) startDashboard(result.email);
+    else {
+      authForm.hidden = false;
+      authStatus.textContent = "";
+    }
+  } catch (error) {
+    authStatus.textContent = `Unable to check your session: ${error.message} Reload the page to retry.`;
+    authStatus.classList.add("error");
+  }
 }
 
 function showView(name) {
@@ -152,6 +248,7 @@ function renderSetup() {
   setupComplete.hidden = !locked;
   finishConfiguration.hidden = !state.editingSetup;
   finishConfiguration.disabled = !complete || state.savingSetup;
+  resetConfiguration.disabled = state.savingSetup;
   document.querySelector('.tab[data-view="issues"]').disabled = !locked;
   document.querySelector('.tab[data-view="runs"]').disabled = !locked || !state.issueSearchSucceeded;
   document.querySelector('.tab[data-view="jenkins"]').disabled = !locked || !state.issueSearchSucceeded;
@@ -1193,7 +1290,27 @@ finishConfiguration.addEventListener("click", () => {
   state.editingSetup = false;
   renderSetup();
 });
+resetConfiguration.addEventListener("click", async () => {
+  if (!window.confirm(
+    "Reset this account's repository, Jira and Jenkins configuration and remove its saved tokens? "
+    + "Your account, run history and branches will be kept."
+  )) return;
+  state.savingSetup = true;
+  setupRevision += 1;
+  resetConfigurationStatus.classList.remove("success", "error");
+  resetConfigurationStatus.textContent = "Resetting configuration…";
+  renderSetup();
+  try {
+    await api("/api/config/reset", { method: "POST" });
+    window.location.reload();
+  } catch (error) {
+    resetConfigurationStatus.textContent = error.message;
+    resetConfigurationStatus.classList.add("error");
+  } finally {
+    state.savingSetup = false;
+    renderSetup();
+  }
+});
 renderIssues();
 
-refresh();
-window.setInterval(refresh, 3000);
+void initializeSession();

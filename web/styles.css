@@ -44,6 +44,19 @@ h3 { font-size: 1rem; }
 .connection { padding: .45rem .7rem; border: 1px solid #6b778c; border-radius: 999px; font-size: .8rem; }
 .connection.ok { border-color: #57d9a3; color: #d3fcef; }
 .connection.error { border-color: #ff8f73; color: #ffbdad; }
+.account-controls { display: flex; align-items: center; gap: .75rem; font-size: .85rem; }
+.account-controls[hidden] { display: none; }
+.auth-view { max-width: 500px; padding-top: clamp(2rem, 8vh, 5rem); }
+.auth-card { padding: 1.5rem; border: 1px solid #e1e6ef; border-radius: 10px; background: #fff; box-shadow: 0 2px 8px rgb(23 43 77 / 4%); }
+.auth-intro { margin: .5rem 0 1.25rem; color: #626f86; font-size: .9rem; }
+.auth-form, .auth-confirm { display: grid; gap: .5rem; }
+.auth-form[hidden], .auth-confirm[hidden] { display: none; }
+.auth-form label { margin-top: .25rem; color: #253858; font-size: .82rem; font-weight: 700; }
+.auth-form input { width: 100%; padding: .68rem .75rem; border: 1px solid #b8c2d2; border-radius: 6px; font: inherit; }
+.auth-form input:focus { border-color: #0c66e4; outline: 2px solid #85b8ff; outline-offset: 1px; }
+.auth-form .primary { margin-top: .5rem; }
+.auth-switch { border: 0; padding: .45rem; background: transparent; color: #0c66e4; }
+.auth-card > .form-status { margin-top: .65rem; }
 
 main { max-width: 1360px; margin: 0 auto; padding: 1.5rem clamp(1rem, 4vw, 3rem) 3rem; }
 .tabs { display: flex; gap: .4rem; border-bottom: 1px solid #dfe1e6; }
