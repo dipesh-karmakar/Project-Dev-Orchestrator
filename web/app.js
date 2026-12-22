@@ -532,6 +532,7 @@ function renderRunDetail(run) {
   }
   if (["completed", "failed"].includes(run.status) && run.worktree) {
     const reviewActions = element("section", "review-actions");
+    reviewActions.append(element("h4", "", "Review decision"));
     const decisionStatus = element("p", "review-status");
     decisionStatus.setAttribute("role", "status");
     decisionStatus.setAttribute("aria-live", "polite");
@@ -576,11 +577,31 @@ function renderRunDetail(run) {
       const reopen = element("button", "secondary", "Reopen review");
       reopen.type = "button";
       reopen.addEventListener("click", () => updateReviewDecision(run, "reopen", reopen));
-      reviewActions.append(decisionStatus, continueToPublish, upload, reopen);
+      const options = element("div", "review-options");
+      const publishing = element("div", "review-option");
+      publishing.append(
+        element("h5", "", "Publishing"),
+        element(
+          "p", "",
+          run.status === "completed"
+            ? "Continue to push the accepted branch or manage the pull request."
+            : "View the publishing requirements for this run.",
+        ),
+        continueToPublish,
+      );
+      const jira = element("div", "review-option");
+      jira.append(
+        element("h5", "", "Jira artifacts"),
+        element("p", "", "Upload the analysis, test results and patch to this issue."),
+        upload,
+      );
+      options.append(publishing, jira);
+      const reviewReset = element("div", "review-reset");
+      reviewReset.append(element("p", "", "Need to make further changes?"), reopen);
+      reviewActions.append(decisionStatus, options, reviewReset);
     } else {
       decisionStatus.textContent =
         "Choose whether to accept this fix or request a revision. Accepting enables artifact upload to Jira.";
-      const controls = element("div", "review-controls");
       const accept = element("button", "approve", "Accept fix");
       accept.type = "button";
       accept.addEventListener("click", () => updateReviewDecision(run, "accept", accept));
@@ -658,15 +679,33 @@ function renderRunDetail(run) {
         }
       });
 
-      controls.append(accept, requestChanges, upload);
-      reviewActions.append(decisionStatus, controls, form);
+      const options = element("div", "review-options");
+      const acceptance = element("div", "review-option");
+      acceptance.append(
+        element("h5", "", "Accept the fix"),
+        element("p", "", "Accept the review and continue to the next step."),
+        accept,
+      );
+      const revision = element("div", "review-option");
+      revision.append(
+        element("h5", "", "Request a revision"),
+        element("p", "", "Ask the agent to make further changes before accepting."),
+        requestChanges,
+        form,
+      );
+      options.append(acceptance, revision);
+      const jira = element("div", "review-reset");
+      jira.append(element("p", "", "Jira upload becomes available after acceptance."), upload);
+      reviewActions.append(decisionStatus, options, jira);
     }
     review.append(reviewActions);
   }
   const output = element("pre", "log-output", text(run.log) || "Waiting for output…");
   output.setAttribute("aria-label", `Log output for ${text(run.issue_key)}`);
   output.dataset.runId = run.id;
-  runDetail.append(header, meta, review, output);
+  const outputSection = element("section", "run-output");
+  outputSection.append(element("h4", "", "Run output"), output);
+  runDetail.append(header, meta, review, outputSection);
   runDetail.dataset.runId = run.id;
   runDetail.dataset.updatedAt = run.updated_at || "";
   output.scrollTop = followLog
@@ -891,14 +930,6 @@ function renderPublishStep(run) {
   }
   panel.append(status);
 
-  if (run.github_pr_url) {
-    const pullRequest = element("a", "secondary", "Open GitHub pull request");
-    pullRequest.href = run.github_pr_url;
-    pullRequest.target = "_blank";
-    pullRequest.rel = "noopener noreferrer";
-    panel.append(pullRequest);
-  }
-
   const push = element("button", "primary", pushed ? "Accepted branch pushed" : "Push accepted branch to GitHub");
   push.type = "button";
   push.disabled = pushed || run.status !== "completed";
@@ -910,18 +941,42 @@ function renderPublishStep(run) {
   }
   panel.append(push);
 
-  if (pushed && !run.github_pr_url) {
-    const createPr = element("button", "secondary", "Create GitHub pull request (optional)");
-    createPr.type = "button";
-    createPr.addEventListener("click", () => createGithubPullRequest(run, createPr));
-    panel.append(createPr);
-  }
-
-  if (pushed) {
-    const buildsLink = element("button", "secondary", "Open Jenkins builds");
-    buildsLink.type = "button";
-    buildsLink.addEventListener("click", () => showView("jenkins"));
-    panel.append(buildsLink);
+  if (pushed || run.github_pr_url) {
+    const followup = element("div", "publish-followup");
+    followup.append(element("h4", "", "Related actions"));
+    const options = element("div", "review-options");
+    const pullRequestOption = element("div", "review-option");
+    pullRequestOption.append(
+      element("h5", "", "GitHub pull request"),
+      element("p", "", "Open or create a pull request separately from the branch push."),
+    );
+    if (run.github_pr_url) {
+      const pullRequest = element("a", "secondary", "Open GitHub pull request");
+      pullRequest.href = run.github_pr_url;
+      pullRequest.target = "_blank";
+      pullRequest.rel = "noopener noreferrer";
+      pullRequestOption.append(pullRequest);
+    } else {
+      const createPr = element("button", "secondary", "Create GitHub pull request (optional)");
+      createPr.type = "button";
+      createPr.addEventListener("click", () => createGithubPullRequest(run, createPr));
+      pullRequestOption.append(createPr);
+    }
+    options.append(pullRequestOption);
+    if (pushed) {
+      const buildOption = element("div", "review-option");
+      const buildsLink = element("button", "secondary", "Open Jenkins builds");
+      buildsLink.type = "button";
+      buildsLink.addEventListener("click", () => showView("jenkins"));
+      buildOption.append(
+        element("h5", "", "Jenkins"),
+        element("p", "", "Trigger and monitor builds from the Jenkins page."),
+        buildsLink,
+      );
+      options.append(buildOption);
+    }
+    followup.append(options);
+    panel.append(followup);
   }
 
   const back = element("button", "secondary", "Back to run details");
