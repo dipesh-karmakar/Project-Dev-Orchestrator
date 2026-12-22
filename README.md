@@ -175,9 +175,10 @@ share verbose `curl` output, which can expose the `Authorization` header. If a
 token is exposed, revoke it and store a replacement in the keyring.
 
 You can also configure credentials in **Project configuration**. Enter the
-Jira site URL and API token in the Jira connection card, then choose
-**Verify & Save**. The app validates the token before saving it to the OS
-keyring; the token is never stored in SQLite, browser storage, logs, or the
+Jira site URL, project key, account email, and API token in the Jira connection card, then
+choose **Verify & Save**. The app validates the token before saving the URL and
+project key locally and the token to the OS keyring; the token is never stored
+in SQLite, browser storage, logs, or the
 configuration response. Leave the token field blank to use the existing
 keyring token. Jira email and project key remain environment-configured.
 Replacing a token through the UI takes effect immediately; a manual keyring
@@ -185,18 +186,25 @@ replacement requires restarting the dashboard because the Jira client caches
 the current token.
 
 Jenkins configuration is optional. Use the **Jenkins connection** card to enter
-the URL, optional regular Pipeline and multibranch job paths, username, and API
-token, then choose **Verify & Save**. The regular Pipeline path powers the
-default latest build. The multibranch path populates the optional branch
+the URL, optional normal and multibranch job paths, username, API token, and,
+if the normal job uses a remote build token, its separate job build token.
+Then choose **Verify & Save**. The normal job path powers the
+normal build. The multibranch path populates the optional branch
 dropdown. Both paths can be left blank; verification then checks the Jenkins
 identity endpoint. Supplied paths are checked through their Jenkins API
 endpoints. Verification never queues a build and does not prove that the
 account has build permission. The URL, job paths, and username are stored in
-the local settings database, while the token is stored only in the OS keyring.
-Leave the token blank to use the existing keyring token. Values saved in the
+the local settings database, while tokens are stored only in the OS keyring.
+The job build token is scoped to the Jenkins URL and normal job path. Leave
+token fields blank to use the existing keyring tokens. Values saved in the
 UI override the corresponding Jenkins environment variables on future launches.
 
-`JENKINS_PIPELINE_JOB_PATH` is the regular Pipeline job path, and
+The normal build supports Pipeline and freestyle jobs. When a job build token
+is configured, LoopRunner sends a POST to the job's `/build?token=...` endpoint;
+Jenkins or proxy access logs may record that URL. Use HTTPS for remote Jenkins
+servers and avoid sharing or logging the token.
+
+`JENKINS_PIPELINE_JOB_PATH` is the normal job path, and
 `JENKINS_MULTIBRANCH_JOB_PATH` is the multibranch job path, each as Jenkins
 segments, for example
 `job/folder/job/TestRepoBubbleSort`; do not include the branch segment. The app

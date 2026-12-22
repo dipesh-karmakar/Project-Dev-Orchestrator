@@ -33,6 +33,8 @@ const issueRows = document.querySelector("#issue-rows");
 const notice = document.querySelector("#notice");
 const jiraUrlForm = document.querySelector("#jira-url-form");
 const jiraUrlInput = document.querySelector("#jira-base-url");
+const jiraProjectKeyInput = document.querySelector("#jira-project-key");
+const jiraEmailInput = document.querySelector("#jira-email");
 const jiraTokenInput = document.querySelector("#jira-api-token");
 const jiraUrlSubmit = document.querySelector("#jira-url-submit");
 const jiraUrlStatus = document.querySelector("#jira-url-status");
@@ -42,6 +44,7 @@ const jenkinsPipelineJobPathInput = document.querySelector("#jenkins-pipeline-jo
 const jenkinsJobPathInput = document.querySelector("#jenkins-job-path");
 const jenkinsUsernameInput = document.querySelector("#jenkins-username");
 const jenkinsTokenInput = document.querySelector("#jenkins-api-token");
+const jenkinsBuildTokenInput = document.querySelector("#jenkins-build-token");
 const jenkinsSubmit = document.querySelector("#jenkins-submit");
 const jenkinsStatus = document.querySelector("#jenkins-status");
 const jqlForm = document.querySelector("#jql-form");
@@ -57,16 +60,21 @@ const runDetail = document.querySelector("#run-detail");
 const jenkinsBuildTarget = document.querySelector("#jenkins-build-target");
 const jenkinsBuildTrigger = document.querySelector("#jenkins-build-trigger");
 const jenkinsBuildStatus = document.querySelector("#jenkins-build-status");
+const jenkinsNormalTrigger = document.querySelector("#jenkins-normal-trigger");
+const jenkinsNormalStatus = document.querySelector("#jenkins-normal-status");
 let runDetailRequest = 0;
 let pendingRunDetail = null;
 let jenkinsStatusRefreshPending = false;
 let manualBuildsRefreshPending = false;
 let manualBuildTriggerPending = false;
 let jenkinsBranchesLoaded = false;
+let jenkinsBranchesError = "";
 let jenkinsPageError = "";
 let jenkinsTriggerError = "";
+let jenkinsTriggerErrorTarget = "";
 let issueQueryVersion = 0;
 let jiraUrlSaved = false;
+let jiraSettingsLoaded = false;
 let jenkinsSettingsLoaded = false;
 let repoSettingsLoaded = false;
 
@@ -572,13 +580,13 @@ async function createGithubPullRequest(run, button) {
 
 async function loadJenkinsBranches() {
   const selectedBranch = jenkinsBuildTarget.value;
-  const baseOption = element("option", "", "Base build (latest)");
+  const baseOption = element("option", "", "Select a branch");
   baseOption.value = "";
   jenkinsBuildTarget.replaceChildren(baseOption);
   if (!state.jenkinsBranchBuildsConfigured) {
     state.jenkinsBranches = [];
     jenkinsBranchesLoaded = true;
-    jenkinsPageError = "";
+    jenkinsBranchesError = "";
     renderManualJenkinsStatus();
     return;
   }
@@ -594,11 +602,11 @@ async function loadJenkinsBranches() {
       jenkinsBuildTarget.value = selectedBranch;
     }
     jenkinsBranchesLoaded = true;
-    jenkinsPageError = "";
+    jenkinsBranchesError = "";
     renderManualJenkinsStatus();
   } catch (error) {
     jenkinsBranchesLoaded = false;
-    jenkinsPageError = error.message;
+    jenkinsBranchesError = error.message;
     renderManualJenkinsStatus();
   }
 }
@@ -609,7 +617,7 @@ async function refreshManualJenkinsBuilds() {
   try {
     const result = await api("/api/jenkins/builds");
     state.jenkinsBuilds = result.builds;
-    if (jenkinsBranchesLoaded) jenkinsPageError = "";
+    jenkinsPageError = "";
     renderManualJenkinsStatus();
   } catch (error) {
     jenkinsPageError = error.message;
@@ -626,7 +634,11 @@ async function loadJenkinsPage() {
 
 function renderManualJenkinsStatus() {
   const branch = jenkinsBuildTarget.value;
-  const target = branch ? "branch" : "pipeline";
+  renderJenkinsTargetStatus("pipeline", "", jenkinsNormalTrigger, jenkinsNormalStatus);
+  renderJenkinsTargetStatus("branch", branch, jenkinsBuildTrigger, jenkinsBuildStatus);
+}
+
+function renderJenkinsTargetStatus(target, branch, button, status) {
   const selectedBuild = state.jenkinsBuilds.find(
     (build) => build.target === target && (target !== "branch" || build.branch === branch),
   );
@@ -636,53 +648,57 @@ function renderManualJenkinsStatus() {
   const isBuilding = Boolean(
     selectedBuild && ["queued", "running"].includes(selectedBuild.status),
   );
-  jenkinsBuildTrigger.disabled = !configured || isBuilding || manualBuildTriggerPending;
-  if (jenkinsTriggerError) {
-    jenkinsBuildStatus.textContent = jenkinsTriggerError;
+  button.disabled = !configured || isBuilding || manualBuildTriggerPending;
+  if (jenkinsTriggerError && jenkinsTriggerErrorTarget === target) {
+    status.textContent = jenkinsTriggerError;
     return;
   }
   if (manualBuildTriggerPending) {
-    jenkinsBuildStatus.textContent = "Queueing Jenkins build…";
+    status.textContent = "Queueing Jenkins build…";
     return;
   }
   if (jenkinsPageError) {
-    jenkinsBuildStatus.textContent = jenkinsPageError;
+    status.textContent = jenkinsPageError;
+    return;
+  }
+  if (target === "branch" && jenkinsBranchesError) {
+    status.textContent = jenkinsBranchesError;
     return;
   }
   if (!configured) {
-    jenkinsBuildStatus.textContent = target === "pipeline"
-      ? "Configure a regular Pipeline job path to enable base builds."
+    status.textContent = target === "pipeline"
+      ? "Configure a Jenkins job path to enable normal builds."
       : "Choose an available branch or configure a multibranch job path.";
     return;
   }
   if (!selectedBuild) {
-    jenkinsBuildStatus.textContent = "No build started.";
+    status.textContent = "No build started.";
     return;
   }
   const result = text(selectedBuild.result);
   if (selectedBuild.status === "queued") {
-    jenkinsBuildStatus.textContent = "Build queued.";
+    status.textContent = "Build queued.";
   } else if (selectedBuild.status === "running") {
-    jenkinsBuildStatus.textContent = "Build running.";
+    status.textContent = "Build running.";
   } else if (selectedBuild.status === "completed") {
-    jenkinsBuildStatus.textContent = result === "SUCCESS"
+    status.textContent = result === "SUCCESS"
       ? "Build succeeded."
       : `Build completed: ${result || "unknown result"}.`;
   } else if (selectedBuild.status === "cancelled") {
-    jenkinsBuildStatus.textContent = "Build cancelled.";
+    status.textContent = "Build cancelled.";
   } else {
-    jenkinsBuildStatus.textContent = `Build failed: ${result || "unknown result"}.`;
+    status.textContent = `Build failed: ${result || "unknown result"}.`;
   }
 }
 
-async function triggerManualJenkinsBuild() {
-  const branch = jenkinsBuildTarget.value;
-  const target = branch ? "branch" : "pipeline";
+async function triggerManualJenkinsBuild(target) {
+  const branch = target === "branch" ? jenkinsBuildTarget.value : "";
   const confirmation = branch
     ? `Trigger a Jenkins build for branch ${branch}?`
-    : "Trigger the configured base Jenkins Pipeline?";
+    : "Trigger the configured normal Jenkins build?";
   if (!window.confirm(confirmation)) return;
   jenkinsTriggerError = "";
+  jenkinsTriggerErrorTarget = target;
   manualBuildTriggerPending = true;
   renderManualJenkinsStatus();
   try {
@@ -843,8 +859,11 @@ async function refresh() {
       jenkinsBranchesLoaded = false;
     }
     state.repoConfigured = Boolean(health.repoConfigured);
-    if (document.activeElement !== jiraUrlInput) {
-      jiraUrlInput.value = health.jiraBaseUrl;
+    if (!jiraSettingsLoaded && !jiraUrlForm.contains(document.activeElement)) {
+      jiraUrlInput.value = text(health.jiraBaseUrl);
+      jiraProjectKeyInput.value = text(health.jiraProjectKey);
+      jiraEmailInput.value = text(health.jiraEmail);
+      jiraSettingsLoaded = true;
     }
     if (
       !jenkinsSettingsLoaded
@@ -911,10 +930,14 @@ async function saveJiraBaseUrl(event) {
       method: "POST",
       body: JSON.stringify({
         baseUrl: jiraUrlInput.value.trim(),
+        projectKey: jiraProjectKeyInput.value.trim(),
+        email: jiraEmailInput.value.trim(),
         apiToken: jiraTokenInput.value,
       }),
     });
     jiraUrlInput.value = result.jiraBaseUrl;
+    jiraProjectKeyInput.value = result.jiraProjectKey;
+    jiraEmailInput.value = result.jiraEmail;
     jiraTokenInput.value = "";
     jiraUrlSaved = true;
     jiraUrlSubmit.textContent = "Saved";
@@ -953,13 +976,18 @@ async function saveJenkinsConfiguration(event) {
         jobPath: jenkinsJobPathInput.value.trim(),
         username: jenkinsUsernameInput.value.trim(),
         apiToken: jenkinsTokenInput.value,
+        buildToken: jenkinsBuildTokenInput.value,
       }),
     });
+    if (jenkinsBuildTokenInput.value && !result.jenkinsBuildTokenConfigured) {
+      throw new Error("The Jenkins build token was not saved. Restart LoopRunner and try again.");
+    }
     jenkinsUrlInput.value = result.jenkinsUrl;
     jenkinsPipelineJobPathInput.value = result.jenkinsPipelineJobPath;
     jenkinsJobPathInput.value = result.jenkinsJobPath;
     jenkinsUsernameInput.value = result.jenkinsUsername;
     jenkinsTokenInput.value = "";
+    jenkinsBuildTokenInput.value = "";
     jenkinsSettingsLoaded = true;
     state.jenkinsPipelineBuildsConfigured = Boolean(result.jenkinsPipelineBuildsConfigured);
     state.jenkinsBranchBuildsConfigured = Boolean(result.jenkinsBranchBuildsConfigured);
@@ -1053,6 +1081,7 @@ repoPathInput.addEventListener("input", () => {
 });
 jiraUrlForm.addEventListener("submit", saveJiraBaseUrl);
 jiraUrlForm.addEventListener("input", () => {
+  jiraSettingsLoaded = true;
   jiraUrlSaved = false;
   jiraUrlSubmit.disabled = false;
   jiraUrlSubmit.textContent = "Verify & Save";
@@ -1067,10 +1096,10 @@ jenkinsForm.addEventListener("input", () => {
 });
 jenkinsBuildTarget.addEventListener("change", () => {
   jenkinsTriggerError = "";
-  jenkinsPageError = "";
   renderManualJenkinsStatus();
 });
-jenkinsBuildTrigger.addEventListener("click", triggerManualJenkinsBuild);
+jenkinsBuildTrigger.addEventListener("click", () => triggerManualJenkinsBuild("branch"));
+jenkinsNormalTrigger.addEventListener("click", () => triggerManualJenkinsBuild("pipeline"));
 jqlForm.addEventListener("submit", executeJql);
 renderIssues();
 

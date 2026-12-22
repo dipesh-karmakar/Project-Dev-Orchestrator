@@ -73,6 +73,7 @@ class AppError(Exception):
 
 JIRA_KEYRING_SERVICE = "project-dev-orchestrator"
 JENKINS_KEYRING_SERVICE = "project-dev-orchestrator-jenkins"
+JENKINS_BUILD_KEYRING_SERVICE = "project-dev-orchestrator-jenkins-build"
 
 
 def normalize_api_token(value: Any, service_name: str) -> str | None:
@@ -142,6 +143,24 @@ def normalize_jira_base_url(value: str) -> str:
     ):
         raise AppError("JIRA_BASE_URL must be an HTTPS Atlassian Cloud site URL.")
     return f"https://{hostname.lower()}"
+
+
+def normalize_jira_project_key(value: str) -> str:
+    if not isinstance(value, str):
+        raise AppError("Jira project key must be text.")
+    project_key = value.strip().upper()
+    if not PROJECT_KEY_RE.fullmatch(project_key):
+        raise AppError("Jira project key must start with a letter and contain only letters and digits.")
+    return project_key
+
+
+def normalize_jira_email(value: str) -> str:
+    if not isinstance(value, str):
+        raise AppError("Jira account email must be text.")
+    email = value.strip().lower()
+    if not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", email):
+        raise AppError("Enter a valid Jira account email.")
+    return email
 
 
 def normalize_jenkins_base_url(value: str) -> str:
@@ -265,6 +284,7 @@ class Config:
     jenkins_multibranch_job_path: str = ""
     jenkins_pipeline_job_path: str = ""
     jenkins_username: str = ""
+    jenkins_build_token_configured: bool = False
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -832,6 +852,35 @@ class JenkinsClient:
         self._token: str | None = None
         self._token_lock = threading.Lock()
 
+    def _build_token_account(self) -> str:
+        return f"{self.config.jenkins_url}/{self.config.jenkins_pipeline_job_path}"
+
+    def _get_build_token(self) -> str:
+        secret_tool = shutil.which("secret-tool")
+        if secret_tool is None:
+            raise AppError("The OS keyring helper 'secret-tool' is missing.", 503)
+        try:
+            result = subprocess.run(
+                [
+                    secret_tool,
+                    "lookup",
+                    "service",
+                    JENKINS_BUILD_KEYRING_SERVICE,
+                    "account",
+                    self._build_token_account(),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AppError("Could not read the Jenkins build token from the OS keyring.", 503) from exc
+        token = result.stdout.strip()
+        if result.returncode != 0 or not token:
+            raise AppError("No Jenkins build token is available for this job in the OS keyring.", 503)
+        return token
+
     @property
     def connection_configured(self) -> bool:
         return bool(self.config.jenkins_url and self.config.jenkins_username)
@@ -1024,12 +1073,18 @@ class JenkinsClient:
             )
         job_url = self._pipeline_url()
         job = self._get_json(f"{job_url}/api/json?tree=name,url,_class")
-        if job.get("_class") != "org.jenkinsci.plugins.workflow.job.WorkflowJob":
+        if job.get("_class") not in {
+            "org.jenkinsci.plugins.workflow.job.WorkflowJob",
+            "hudson.model.FreeStyleProject",
+        }:
             raise AppError(
-                "The configured base job is not a regular Jenkins Pipeline job.",
+                "The configured base job is not a regular Jenkins Pipeline or freestyle job.",
                 409,
             )
-        _, headers, _ = self._authorized_request(f"{job_url}/build", method="POST")
+        trigger_url = f"{job_url}/build"
+        if self.config.jenkins_build_token_configured:
+            trigger_url += f"?{urlencode({'token': self._get_build_token()})}"
+        _, headers, _ = self._authorized_request(trigger_url, method="POST")
         location = next(
             (value for key, value in headers.items() if key.lower() == "location"),
             "",
@@ -3366,6 +3421,18 @@ class Orchestrator:
         saved_base_url = self.store.get_setting("jira_base_url")
         if saved_base_url is not None:
             config = replace(config, jira_base_url=normalize_jira_base_url(saved_base_url))
+        saved_project_key = self.store.get_setting("jira_project_key")
+        if saved_project_key is not None:
+            config = replace(
+                config,
+                jira_project_key=normalize_jira_project_key(saved_project_key),
+            )
+        saved_email = self.store.get_setting("jira_email")
+        if saved_email is not None:
+            config = replace(
+                config,
+                jira_email=normalize_jira_email(saved_email),
+            )
         saved_repo_path = self.store.get_setting("source_repo_path")
         if saved_repo_path is not None:
             config = replace(config, repo_path=Path(saved_repo_path).expanduser().resolve())
@@ -3402,6 +3469,15 @@ class Orchestrator:
                     saved_jenkins_core["jenkins_username"]
                 ),
             )
+        build_token_job = self.store.get_setting("jenkins_build_token_job")
+        config = replace(
+            config,
+            jenkins_build_token_configured=bool(
+                config.jenkins_pipeline_job_path
+                and build_token_job
+                == f"{config.jenkins_url}/{config.jenkins_pipeline_job_path}"
+            ),
+        )
         self.config = config
         self.jira = JiraClient(config)
         self.jenkins = JenkinsClient(config)
@@ -3431,13 +3507,34 @@ class Orchestrator:
         self,
         value: str,
         api_token_value: Any = None,
+        project_key_value: str | None = None,
+        email_value: str | None = None,
     ) -> dict[str, Any]:
         base_url = normalize_jira_base_url(value)
         api_token = normalize_api_token(api_token_value, "Jira")
+        project_key = (
+            normalize_jira_project_key(project_key_value)
+            if project_key_value is not None
+            else self.config.jira_project_key
+        )
+        if not project_key:
+            raise AppError("Enter a Jira project key before connecting Jira.", 400)
+        email = (
+            normalize_jira_email(email_value)
+            if email_value is not None
+            else self.config.jira_email
+        )
+        if not email:
+            raise AppError("Enter a Jira account email before connecting Jira.", 400)
         with self._jira_config_lock, self.runner._lock:
             if self.store.has_active_runs():
                 raise AppError("Cannot change the Jira site while an agent run is active.", 409)
-            config = replace(self.config, jira_base_url=base_url)
+            config = replace(
+                self.config,
+                jira_base_url=base_url,
+                jira_project_key=project_key,
+                jira_email=email,
+            )
             jira = JiraClient(config)
             jira.validate_credentials(api_token=api_token)
             if api_token is not None:
@@ -3448,12 +3545,21 @@ class Orchestrator:
                     "LoopRunner Jira token",
                 )
                 jira._token = api_token
-            self.store.set_setting("jira_base_url", base_url)
+            self.store.set_settings({
+                "jira_base_url": base_url,
+                "jira_project_key": project_key,
+                "jira_email": email,
+            })
             self.config = config
             self.jira = jira
             self.runner.config = config
             self.runner.jira = jira
-        return {"jiraBaseUrl": base_url, "jiraTokenConfigured": True}
+        return {
+            "jiraBaseUrl": base_url,
+            "jiraProjectKey": project_key,
+            "jiraEmail": email,
+            "jiraTokenConfigured": True,
+        }
 
     def set_jenkins_configuration(
         self,
@@ -3462,6 +3568,7 @@ class Orchestrator:
         username_value: str,
         api_token_value: Any = None,
         pipeline_job_path_value: str = "",
+        build_token_value: Any = None,
     ) -> dict[str, Any]:
         jenkins_url = normalize_jenkins_base_url(url_value)
         if not isinstance(job_path_value, str):
@@ -3476,6 +3583,10 @@ class Orchestrator:
         )
         username = normalize_jenkins_username(username_value)
         api_token = normalize_api_token(api_token_value, "Jenkins")
+        build_token = normalize_api_token(build_token_value, "Jenkins build")
+        if build_token is not None and not pipeline_job_path:
+            raise AppError("Enter a Jenkins job path before saving a build token.")
+        build_token_job = f"{jenkins_url}/{pipeline_job_path}" if pipeline_job_path else ""
         with self._jira_config_lock, self.runner._lock:
             if self.store.has_active_jenkins_builds():
                 raise AppError(
@@ -3488,6 +3599,11 @@ class Orchestrator:
                 jenkins_multibranch_job_path=job_path,
                 jenkins_pipeline_job_path=pipeline_job_path,
                 jenkins_username=username,
+                jenkins_build_token_configured=bool(
+                    build_token is not None
+                    or build_token_job
+                    and self.store.get_setting("jenkins_build_token_job") == build_token_job
+                ),
             )
             jenkins = JenkinsClient(config)
             jenkins.validate_credentials(api_token=api_token)
@@ -3499,12 +3615,22 @@ class Orchestrator:
                     "LoopRunner Jenkins token",
                 )
                 jenkins._token = api_token
+            if build_token is not None:
+                store_keyring_secret(
+                    JENKINS_BUILD_KEYRING_SERVICE,
+                    build_token_job,
+                    build_token,
+                    "LoopRunner Jenkins build token",
+                )
             self.store.set_settings(
                 {
                     "jenkins_url": jenkins_url,
                     "jenkins_job_path": job_path,
                     "jenkins_pipeline_job_path": pipeline_job_path,
                     "jenkins_username": username,
+                    "jenkins_build_token_job": (
+                        build_token_job if config.jenkins_build_token_configured else ""
+                    ),
                 }
             )
             self.config = config
@@ -3519,6 +3645,7 @@ class Orchestrator:
             "jenkinsConfigured": self.jenkins.configured,
             "jenkinsPipelineBuildsConfigured": self.jenkins.pipeline_builds_configured,
             "jenkinsBranchBuildsConfigured": self.jenkins.branch_builds_configured,
+            "jenkinsBuildTokenConfigured": config.jenkins_build_token_configured,
             "jenkinsTokenConfigured": True,
         }
 
@@ -3685,6 +3812,8 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                             and orchestrator.config.jira_email
                         ),
                         "jiraBaseUrl": orchestrator.config.jira_base_url,
+                        "jiraProjectKey": orchestrator.config.jira_project_key,
+                        "jiraEmail": orchestrator.config.jira_email,
                         "repoConfigured": orchestrator.config.repo_path.is_dir(),
                         "sourceRepoPath": (
                             str(orchestrator.config.repo_path)
@@ -3737,10 +3866,21 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                 if parsed.path == "/api/config/jira":
                     data = self._read_json()
                     base_url = data.get("baseUrl")
+                    project_key = data.get("projectKey")
+                    email = data.get("email")
                     if not isinstance(base_url, str):
                         raise AppError("Jira base URL must be text.")
+                    if not isinstance(project_key, str):
+                        raise AppError("Jira project key must be text.")
+                    if not isinstance(email, str):
+                        raise AppError("Jira account email must be text.")
                     self._send_json(
-                        orchestrator.set_jira_configuration(base_url, data.get("apiToken"))
+                        orchestrator.set_jira_configuration(
+                            base_url,
+                            data.get("apiToken"),
+                            project_key,
+                            email,
+                        )
                     )
                     return
                 if parsed.path == "/api/config/jenkins":
@@ -3757,21 +3897,13 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                         raise AppError("Jenkins Pipeline job path must be text.")
                     if not isinstance(username, str):
                         raise AppError("Jenkins username must be text.")
-                    configuration = (
-                        orchestrator.set_jenkins_configuration(
-                            jenkins_url,
-                            job_path,
-                            username,
-                            data.get("apiToken"),
-                            pipeline_job_path,
-                        )
-                        if pipeline_job_path.strip()
-                        else orchestrator.set_jenkins_configuration(
-                            jenkins_url,
-                            job_path,
-                            username,
-                            data.get("apiToken"),
-                        )
+                    configuration = orchestrator.set_jenkins_configuration(
+                        jenkins_url,
+                        job_path,
+                        username,
+                        data.get("apiToken"),
+                        pipeline_job_path,
+                        data.get("buildToken"),
                     )
                     self._send_json(configuration)
                     return

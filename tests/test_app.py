@@ -36,6 +36,8 @@ from app import (
     make_handler,
     normalize_jenkins_base_url,
     normalize_jira_base_url,
+    normalize_jira_project_key,
+    normalize_jira_email,
     normalize_source_repo_path,
 )
 
@@ -401,6 +403,32 @@ class JenkinsClientTests(unittest.TestCase):
                 client.trigger_pipeline_build()
         request.assert_called_once()
 
+    def test_triggers_freestyle_job_with_encoded_build_token(self):
+        client = JenkinsClient(replace(
+            self.client.config,
+            jenkins_pipeline_job_path="job/team/job/base",
+            jenkins_build_token_configured=True,
+        ))
+        with (
+            patch.object(client, "_get_build_token", return_value="token +/="),
+            patch.object(
+                client,
+                "_authorized_request",
+                side_effect=[
+                    (200, {}, b'{"name":"base","_class":"hudson.model.FreeStyleProject"}'),
+                    (201, {"Location": "/ci/queue/item/44/"}, b""),
+                ],
+            ) as request,
+        ):
+            result = client.trigger_pipeline_build()
+
+        self.assertEqual("https://jenkins.example/ci/queue/item/44/", result)
+        self.assertEqual(
+            "https://jenkins.example/ci/job/team/job/base/build?token=token+%2B%2F%3D",
+            request.call_args_list[1].args[0],
+        )
+        self.assertEqual("POST", request.call_args_list[1].kwargs["method"])
+
     def test_lists_available_multibranch_jobs(self):
         with patch.object(
             self.client,
@@ -644,6 +672,21 @@ class JiraUrlConfigTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(AppError):
                 normalize_jira_base_url(value)
 
+    def test_normalizes_and_restricts_jira_project_keys(self):
+        self.assertEqual("BS", normalize_jira_project_key(" bs "))
+        for value in ("", "1BS", "BS-1", "B S", "BS_1"):
+            with self.subTest(value=value), self.assertRaises(AppError):
+                normalize_jira_project_key(value)
+
+    def test_normalizes_and_restricts_jira_account_emails(self):
+        self.assertEqual(
+            "dipesh.karmakar@gmail.com",
+            normalize_jira_email(" Dipesh.Karmakar@gmail.com "),
+        )
+        for value in ("", "dipesh", "dipesh@localhost", "dipesh@site"):
+            with self.subTest(value=value), self.assertRaises(AppError):
+                normalize_jira_email(value)
+
     def test_verifies_and_persists_site_url_for_next_launch(self):
         orchestrator = Orchestrator(self.config)
         with patch.object(JiraClient, "_request_json", return_value={}) as request:
@@ -656,6 +699,28 @@ class JiraUrlConfigTests(unittest.TestCase):
 
         restarted = Orchestrator(self.config)
         self.assertEqual(saved_url, restarted.config.jira_base_url)
+
+    def test_persists_project_key_for_next_launch(self):
+        orchestrator = Orchestrator(self.config)
+        with patch.object(JiraClient, "_request_json", return_value={}):
+            result = orchestrator.set_jira_configuration(
+                "https://old-site.atlassian.net",
+                None,
+                "bs",
+                "dipesh.karmakar@gmail.com",
+            )
+
+        self.assertEqual("BS", result["jiraProjectKey"])
+        self.assertEqual(
+            "BS",
+            orchestrator.store.get_setting("jira_project_key"),
+        )
+        self.assertEqual(
+            "dipesh.karmakar@gmail.com",
+            orchestrator.store.get_setting("jira_email"),
+        )
+        restarted = Orchestrator(self.config)
+        self.assertEqual("BS", restarted.config.jira_project_key)
 
     def test_does_not_save_site_when_authentication_fails(self):
         orchestrator = Orchestrator(self.config)
@@ -846,6 +911,37 @@ class JenkinsConfigTests(unittest.TestCase):
         self.assertEqual("job/team/job/project", restarted.config.jenkins_multibranch_job_path)
         self.assertEqual("job/team/job/base-pipeline", restarted.config.jenkins_pipeline_job_path)
         self.assertEqual("jenkins-user", restarted.config.jenkins_username)
+
+    def test_build_token_is_job_scoped_and_only_stored_in_keyring(self):
+        token = "test-build-token"
+        orchestrator = Orchestrator(self.config)
+        with (
+            patch.object(JenkinsClient, "validate_credentials"),
+            patch("app.store_keyring_secret") as store_secret,
+        ):
+            result = orchestrator.set_jenkins_configuration(
+                "https://jenkins.example", "", "tester", None,
+                "job/base", token,
+            )
+
+        store_secret.assert_called_once_with(
+            "project-dev-orchestrator-jenkins-build",
+            "https://jenkins.example/job/base",
+            token,
+            "LoopRunner Jenkins build token",
+        )
+        self.assertTrue(result["jenkinsBuildTokenConfigured"])
+        self.assertNotIn(token, json.dumps(result))
+        with sqlite3.connect(orchestrator.store.database_path) as connection:
+            values = connection.execute("SELECT value FROM settings").fetchall()
+        self.assertNotIn(token, [value[0] for value in values])
+        self.assertTrue(Orchestrator(self.config).config.jenkins_build_token_configured)
+
+        with patch.object(JenkinsClient, "validate_credentials"):
+            orchestrator.set_jenkins_configuration(
+                "https://jenkins.example", "", "tester", None, "job/other",
+            )
+        self.assertFalse(orchestrator.config.jenkins_build_token_configured)
 
     def test_does_not_save_jenkins_settings_when_credential_verification_fails(self):
         orchestrator = Orchestrator(self.config)
@@ -1044,7 +1140,12 @@ class HttpResponseTests(unittest.TestCase):
         handler.headers = Message()
         handler.headers["Content-Type"] = "application/json"
         body = json.dumps(
-            {"baseUrl": "https://example.atlassian.net", "apiToken": token}
+            {
+                "baseUrl": "https://example.atlassian.net",
+                "projectKey": "BS",
+                "email": "dipesh.karmakar@gmail.com",
+                "apiToken": token,
+            }
         ).encode("utf-8")
         handler.headers["Content-Length"] = str(len(body))
         handler.rfile = io.BytesIO(body)
@@ -1059,11 +1160,14 @@ class HttpResponseTests(unittest.TestCase):
         orchestrator.set_jira_configuration.assert_called_once_with(
             "https://example.atlassian.net",
             token,
+            "BS",
+            "dipesh.karmakar@gmail.com",
         )
         self.assertNotIn(token.encode("utf-8"), handler.wfile.getvalue())
 
     def test_jenkins_config_endpoint_does_not_echo_the_api_token(self):
         token = "temporary-jenkins-api-token"
+        build_token = "temporary-jenkins-build-token"
         orchestrator = Mock()
         orchestrator.set_jenkins_configuration.return_value = {
             "jenkinsUrl": "https://jenkins.example",
@@ -1083,6 +1187,7 @@ class HttpResponseTests(unittest.TestCase):
                 "jobPath": "",
                 "username": "jenkins-user",
                 "apiToken": token,
+                "buildToken": build_token,
             }
         ).encode("utf-8")
         handler.headers["Content-Length"] = str(len(body))
@@ -1100,8 +1205,11 @@ class HttpResponseTests(unittest.TestCase):
             "",
             "jenkins-user",
             token,
+            "",
+            build_token,
         )
         self.assertNotIn(token.encode("utf-8"), handler.wfile.getvalue())
+        self.assertNotIn(build_token.encode("utf-8"), handler.wfile.getvalue())
 
     def test_review_endpoint_forwards_accept_decision_to_the_runner(self):
         run_id = "b" * 32

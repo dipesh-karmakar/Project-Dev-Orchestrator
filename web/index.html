@@ -78,6 +78,17 @@
               <input id="jira-base-url" name="baseUrl" type="url" maxlength="255"
                 placeholder="https://your-site.atlassian.net" aria-describedby="jira-url-help" required>
             </div>
+            <label for="jira-project-key">Jira project key</label>
+            <div class="setup-control">
+              <input id="jira-project-key" name="projectKey" type="text" maxlength="20"
+                pattern="[A-Za-z][A-Za-z0-9]*"
+                placeholder="BS" aria-describedby="jira-url-help" required>
+            </div>
+            <label for="jira-email">Jira account email</label>
+            <div class="setup-control">
+              <input id="jira-email" name="email" type="email" maxlength="255"
+                autocomplete="email" placeholder="you@example.com" aria-describedby="jira-url-help" required>
+            </div>
             <label for="jira-api-token">Jira API token</label>
             <div class="setup-control">
               <input id="jira-api-token" name="apiToken" type="password" maxlength="8192"
@@ -104,7 +115,7 @@
               <input id="jenkins-url" name="url" type="url" maxlength="2048"
                 placeholder="https://jenkins.example" required>
             </div>
-            <label for="jenkins-pipeline-job-path">Regular Pipeline job path</label>
+            <label for="jenkins-pipeline-job-path">Normal job path (Pipeline or freestyle)</label>
             <div class="setup-control">
               <input id="jenkins-pipeline-job-path" name="pipelineJobPath" type="text" maxlength="1024"
                 placeholder="job/folder/job/base-pipeline" autocomplete="off">
@@ -124,9 +135,14 @@
               <input id="jenkins-api-token" name="apiToken" type="password" maxlength="8192"
                 autocomplete="new-password" placeholder="Enter token to replace the saved token">
             </div>
+            <label for="jenkins-build-token">Jenkins job build token (optional)</label>
+            <div class="setup-control">
+              <input id="jenkins-build-token" name="buildToken" type="password" maxlength="8192"
+                autocomplete="new-password" placeholder="Enter token to replace the saved job token">
+            </div>
             <button id="jenkins-submit" class="secondary" type="submit">Verify &amp; Save</button>
             <p class="subtle">
-              Use a Jenkins API token from your Jenkins user profile, not your password. The token is stored only in the OS keyring. Set a regular Pipeline path for base builds and a multibranch path to enable branch selection. Verification never queues a build.
+              Use a Jenkins API token from your user profile, not your password. The optional job build token is separate. Tokens are stored in the OS keyring; leave blank to keep saved tokens. Verification never queues a build.
             </p>
             <p id="jenkins-status" class="form-status" role="status" aria-live="polite"></p>
           </form>
@@ -198,16 +214,24 @@
       <div class="section-heading">
         <div>
           <h2>Jenkins builds</h2>
-          <p>Trigger the base Pipeline or select a Jenkins branch.</p>
+          <p>Trigger a normal build or select a Jenkins branch.</p>
         </div>
       </div>
       <div class="jenkins-build-controls">
-        <label for="jenkins-build-target">Build target</label>
+        <h3>Normal build</h3>
+        <button id="jenkins-normal-trigger" class="primary" type="button" disabled>Trigger Jenkins Build</button>
+        <p id="jenkins-normal-status" class="jenkins-build-status" role="status" aria-live="polite">
+          Jenkins build status will appear here.
+        </p>
+      </div>
+      <div class="jenkins-build-controls">
+        <h3>Branch build</h3>
+        <label for="jenkins-build-target">Jenkins branch</label>
         <div class="jenkins-build-action">
           <select id="jenkins-build-target" aria-label="Build target">
-            <option value="">Base build (latest)</option>
+            <option value="">Select a branch</option>
           </select>
-          <button id="jenkins-build-trigger" class="primary" type="button" disabled>Trigger Jenkins Build</button>
+          <button id="jenkins-build-trigger" class="primary" type="button" disabled>Trigger branch build</button>
         </div>
         <p id="jenkins-build-status" class="jenkins-build-status" role="status" aria-live="polite">
           Jenkins build status will appear here.
