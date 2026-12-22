@@ -871,6 +871,7 @@ function renderJenkinsTargetStatus(target, branch, button, status) {
   } else {
     status.textContent = `Build failed: ${result || "unknown result"}.`;
   }
+  status.textContent = `Last build status: ${status.textContent}`;
 }
 
 async function triggerManualJenkinsBuild(target) {
