@@ -30,9 +30,9 @@
   <main>
     <nav class="tabs" aria-label="Dashboard sections">
       <button class="tab active" data-view="project" aria-current="page">Project configuration</button>
-      <button class="tab" data-view="issues">Issue tracking</button>
-      <button class="tab" data-view="runs">Agent runs <span id="run-count" class="count">0</span></button>
-      <button class="tab" data-view="jenkins">Jenkins builds</button>
+      <button class="tab" data-view="issues" disabled>Issue tracking</button>
+      <button class="tab" data-view="runs" disabled>Agent runs <span id="run-count" class="count">0</span></button>
+      <button class="tab" data-view="jenkins" disabled>Jenkins builds</button>
     </nav>
     <section id="project-view" class="view">
       <div class="section-heading">
@@ -41,6 +41,11 @@
           <p>Choose the repository agents use and connect the Jira site for this project.</p>
         </div>
       </div>
+      <div id="setup-complete" class="setup-complete" hidden>
+        <p role="status">Configuration successful.</p>
+        <button id="edit-configuration" class="secondary" type="button">Edit configuration</button>
+      </div>
+      <button id="finish-configuration" class="secondary" type="button" hidden>Done editing</button>
       <div class="setup-grid" aria-label="Workspace setup">
         <section class="setup-card" aria-labelledby="repo-title">
           <div class="card-heading">
@@ -51,6 +56,7 @@
             </div>
           </div>
           <form id="repo-form" class="setup-form">
+            <fieldset id="repo-fields" class="setup-fields">
             <label for="source-repo-path">Local repository path</label>
             <div class="setup-control">
               <input id="source-repo-path" name="path" type="text" maxlength="4096"
@@ -62,6 +68,7 @@
               Use an absolute path to a Git checkout. Agents work in isolated worktrees; the selected checkout is not directly edited.
             </p>
             <p id="repo-status" class="form-status" role="status" aria-live="polite"></p>
+            </fieldset>
           </form>
         </section>
         <section class="setup-card" aria-labelledby="jira-title">
@@ -73,6 +80,7 @@
             </div>
           </div>
           <form id="jira-url-form" class="setup-form">
+            <fieldset id="jira-fields" class="setup-fields" disabled>
             <label for="jira-base-url">Jira site URL</label>
             <div class="setup-control">
               <input id="jira-base-url" name="baseUrl" type="url" maxlength="255"
@@ -99,6 +107,7 @@
               Use the site root without <code>/jira/</code>. The token is verified and stored only in the OS keyring; leave blank to use the saved token.
             </p>
             <p id="jira-url-status" class="form-status" role="status" aria-live="polite"></p>
+            </fieldset>
           </form>
         </section>
         <section class="setup-card" aria-labelledby="jenkins-title">
@@ -110,6 +119,7 @@
             </div>
           </div>
           <form id="jenkins-form" class="setup-form">
+            <fieldset id="jenkins-fields" class="setup-fields" disabled>
             <label for="jenkins-url">Jenkins URL</label>
             <div class="setup-control">
               <input id="jenkins-url" name="url" type="url" maxlength="2048"
@@ -118,7 +128,7 @@
             <label for="jenkins-pipeline-job-path">Normal job path (Pipeline or freestyle)</label>
             <div class="setup-control">
               <input id="jenkins-pipeline-job-path" name="pipelineJobPath" type="text" maxlength="1024"
-                placeholder="job/folder/job/base-pipeline" autocomplete="off">
+                placeholder="job/folder/job/base-pipeline" autocomplete="off" required>
             </div>
             <label for="jenkins-job-path">Multibranch job path (optional)</label>
             <div class="setup-control">
@@ -137,7 +147,7 @@
             </div>
             <label for="jenkins-build-token">Jenkins job build token (optional)</label>
             <div class="setup-control">
-              <input id="jenkins-build-token" name="buildToken" type="password" maxlength="8192"
+              <input id="jenkins-build-token" name="buildToken" type="text" maxlength="8192"
                 autocomplete="new-password" placeholder="Enter token to replace the saved job token">
             </div>
             <button id="jenkins-submit" class="secondary" type="submit">Verify &amp; Save</button>
@@ -145,6 +155,7 @@
               Use a Jenkins API token from your user profile, not your password. The optional job build token is separate. Tokens are stored in the OS keyring; leave blank to keep saved tokens. Verification never queues a build.
             </p>
             <p id="jenkins-status" class="form-status" role="status" aria-live="polite"></p>
+            </fieldset>
           </form>
         </section>
       </div>

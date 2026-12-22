@@ -84,8 +84,12 @@ button:disabled { cursor: not-allowed; opacity: .55; }
 .card-heading { display: flex; align-items: flex-start; gap: .75rem; margin-bottom: 1rem; }
 .card-heading p { margin-top: .25rem; color: #626f86; font-size: .82rem; line-height: 1.45; }
 .step-number { display: grid; flex: 0 0 2rem; width: 2rem; height: 2rem; place-items: center; border-radius: 8px; background: #e9f2ff; color: #0c66e4; font-size: .72rem; font-weight: 800; }
-.setup-form { display: grid; gap: .45rem; }
-.setup-form > label, .jql-field label { color: #253858; font-size: .82rem; font-weight: 700; }
+.setup-fields { display: grid; gap: .45rem; min-width: 0; margin: 0; padding: 0; border: 0; }
+.setup-fields:disabled { opacity: .6; }
+.setup-complete { display: flex; align-items: center; gap: 1rem; margin-bottom: 1rem; color: #216e4e; font-weight: 700; }
+.setup-complete[hidden], #finish-configuration[hidden] { display: none; }
+#finish-configuration { margin-bottom: 1rem; }
+.setup-fields > label, .jql-field label { color: #253858; font-size: .82rem; font-weight: 700; }
 .setup-control { display: flex; gap: .55rem; }
 .setup-control input, .jql-field textarea {
   width: 100%;

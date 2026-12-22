@@ -28,6 +28,12 @@ const state = {
   jenkinsBranches: [],
   jenkinsBuilds: [],
   repoConfigured: false,
+  verifiedSetup: { repository: false, jira: false, jenkins: false },
+  setupDirty: { repository: false, jira: false, jenkins: false },
+  setupLoaded: false,
+  editingSetup: false,
+  savingSetup: false,
+  issueSearchSucceeded: false,
 };
 const issueRows = document.querySelector("#issue-rows");
 const notice = document.querySelector("#notice");
@@ -55,6 +61,12 @@ const repoForm = document.querySelector("#repo-form");
 const repoPathInput = document.querySelector("#source-repo-path");
 const repoSubmit = document.querySelector("#repo-submit");
 const repoStatus = document.querySelector("#repo-status");
+const repoFields = document.querySelector("#repo-fields");
+const jiraFields = document.querySelector("#jira-fields");
+const jenkinsFields = document.querySelector("#jenkins-fields");
+const setupComplete = document.querySelector("#setup-complete");
+const editConfiguration = document.querySelector("#edit-configuration");
+const finishConfiguration = document.querySelector("#finish-configuration");
 const runTabs = document.querySelector("#run-tabs");
 const runDetail = document.querySelector("#run-detail");
 const jenkinsBuildTarget = document.querySelector("#jenkins-build-target");
@@ -77,6 +89,7 @@ let jiraUrlSaved = false;
 let jiraSettingsLoaded = false;
 let jenkinsSettingsLoaded = false;
 let repoSettingsLoaded = false;
+let setupRevision = 0;
 
 function text(value) {
   return typeof value === "string" ? value : "";
@@ -109,6 +122,8 @@ async function api(path, options = {}) {
 }
 
 function showView(name) {
+  const tab = document.querySelector(`.tab[data-view="${name}"]`);
+  if (!tab || tab.disabled) return;
   state.activeView = name;
   document.querySelectorAll(".tab").forEach((tab) => {
     const active = tab.dataset.view === name;
@@ -123,6 +138,37 @@ function showView(name) {
   if (name === "jenkins") {
     void loadJenkinsPage();
   }
+}
+
+function renderSetup() {
+  const ready = (name) => state.verifiedSetup[name] && !state.setupDirty[name];
+  const repoReady = ready("repository");
+  const jiraReady = repoReady && ready("jira");
+  const complete = jiraReady && ready("jenkins");
+  const locked = state.setupLoaded && complete && !state.editingSetup && !state.savingSetup;
+  repoFields.disabled = locked || state.savingSetup;
+  jiraFields.disabled = locked || state.savingSetup || !repoReady;
+  jenkinsFields.disabled = locked || state.savingSetup || !jiraReady;
+  setupComplete.hidden = !locked;
+  finishConfiguration.hidden = !state.editingSetup;
+  finishConfiguration.disabled = !complete || state.savingSetup;
+  document.querySelector('.tab[data-view="issues"]').disabled = !locked;
+  document.querySelector('.tab[data-view="runs"]').disabled = !locked || !state.issueSearchSucceeded;
+  document.querySelector('.tab[data-view="jenkins"]').disabled = !locked || !state.issueSearchSucceeded;
+  if (state.activeView !== "project" && document.querySelector(`.tab[data-view="${state.activeView}"]`).disabled) {
+    showView("project");
+  }
+}
+
+function resetIssueSearch() {
+  state.issueSearchSucceeded = false;
+  state.jql = null;
+  state.issues = [];
+  state.attachmentChoices.clear();
+  issueQueryVersion += 1;
+  jqlSubmit.disabled = false;
+  jqlStatus.textContent = "Configuration updated. Search issues to continue.";
+  renderIssues();
 }
 
 function renderIssues() {
@@ -843,6 +889,7 @@ async function refreshActiveJenkinsRuns() {
 
 async function refresh() {
   setNotice("");
+  const refreshRevision = setupRevision;
   try {
     const [health, runResult] = await Promise.all([
       api("/api/health"),
@@ -859,6 +906,15 @@ async function refresh() {
       jenkinsBranchesLoaded = false;
     }
     state.repoConfigured = Boolean(health.repoConfigured);
+    if (refreshRevision === setupRevision) {
+      state.verifiedSetup = {
+        repository: Boolean(health.verifiedSetup.repository),
+        jira: Boolean(health.verifiedSetup.jira),
+        jenkins: Boolean(health.verifiedSetup.jenkins),
+      };
+      state.setupLoaded = true;
+      renderSetup();
+    }
     if (!jiraSettingsLoaded && !jiraUrlForm.contains(document.activeElement)) {
       jiraUrlInput.value = text(health.jiraBaseUrl);
       jiraProjectKeyInput.value = text(health.jiraProjectKey);
@@ -866,8 +922,7 @@ async function refresh() {
       jiraSettingsLoaded = true;
     }
     if (
-      !jenkinsSettingsLoaded
-      || !jenkinsForm.contains(document.activeElement)
+      !jenkinsSettingsLoaded && !jenkinsForm.contains(document.activeElement)
     ) {
       jenkinsUrlInput.value = text(health.jenkinsUrl);
       jenkinsPipelineJobPathInput.value = text(health.jenkinsPipelineJobPath);
@@ -876,7 +931,7 @@ async function refresh() {
       jenkinsSettingsLoaded = true;
       if (health.jenkinsConnectionConfigured && !health.jenkinsConfigured) {
         jenkinsStatus.textContent =
-          "Connection details are present. Add a regular Pipeline or multibranch job path to enable builds.";
+          "Add and verify a normal job path to complete setup.";
       }
     }
     if (!repoSettingsLoaded && document.activeElement !== repoPathInput) {
@@ -922,6 +977,8 @@ async function refresh() {
 
 async function saveJiraBaseUrl(event) {
   event.preventDefault();
+  state.savingSetup = true;
+  renderSetup();
   jiraUrlSubmit.disabled = true;
   jiraUrlStatus.classList.remove("success", "error");
   jiraUrlStatus.textContent = "Verifying and saving Jira site…";
@@ -941,13 +998,11 @@ async function saveJiraBaseUrl(event) {
     jiraTokenInput.value = "";
     jiraUrlSaved = true;
     jiraUrlSubmit.textContent = "Saved";
-    state.jql = null;
-    state.issues = [];
-    state.attachmentChoices.clear();
-    issueQueryVersion += 1;
-    jqlSubmit.disabled = false;
-    renderIssues();
-    jqlStatus.textContent = "Jira site updated. Execute a JQL query to load issues.";
+    setupRevision += 1;
+    state.verifiedSetup.jira = true;
+    state.setupDirty.jira = false;
+    resetIssueSearch();
+    renderSetup();
     jiraUrlStatus.textContent = "Jira site verified. API token stored in the OS keyring.";
     jiraUrlStatus.classList.add("success");
     const connection = document.querySelector("#connection");
@@ -959,11 +1014,15 @@ async function saveJiraBaseUrl(event) {
     jiraUrlStatus.classList.add("error");
   } finally {
     jiraUrlSubmit.disabled = jiraUrlSaved;
+    state.savingSetup = false;
+    renderSetup();
   }
 }
 
 async function saveJenkinsConfiguration(event) {
   event.preventDefault();
+  state.savingSetup = true;
+  renderSetup();
   jenkinsSubmit.disabled = true;
   jenkinsStatus.classList.remove("success", "error");
   jenkinsStatus.textContent = "Verifying Jenkins connection and job paths…";
@@ -991,6 +1050,11 @@ async function saveJenkinsConfiguration(event) {
     jenkinsSettingsLoaded = true;
     state.jenkinsPipelineBuildsConfigured = Boolean(result.jenkinsPipelineBuildsConfigured);
     state.jenkinsBranchBuildsConfigured = Boolean(result.jenkinsBranchBuildsConfigured);
+    setupRevision += 1;
+    state.verifiedSetup.jenkins = Boolean(result.jenkinsPipelineBuildsConfigured);
+    state.setupDirty.jenkins = false;
+    resetIssueSearch();
+    renderSetup();
     jenkinsBranchesLoaded = false;
     jenkinsSubmit.textContent = "Saved";
     jenkinsStatus.textContent = result.jenkinsConfigured
@@ -1003,11 +1067,15 @@ async function saveJenkinsConfiguration(event) {
     jenkinsStatus.classList.add("error");
   } finally {
     jenkinsSubmit.disabled = false;
+    state.savingSetup = false;
+    renderSetup();
   }
 }
 
 async function saveSourceRepoPath(event) {
   event.preventDefault();
+  state.savingSetup = true;
+  renderSetup();
   repoSubmit.disabled = true;
   repoStatus.classList.remove("success", "error");
   repoStatus.textContent = "Verifying the local Git repository…";
@@ -1022,11 +1090,18 @@ async function saveSourceRepoPath(event) {
       "Repository verified and saved. Existing runs remain bound to their original repository.";
     repoStatus.classList.add("success");
     state.repoConfigured = true;
+    setupRevision += 1;
+    state.verifiedSetup.repository = true;
+    state.setupDirty.repository = false;
+    resetIssueSearch();
+    renderSetup();
   } catch (error) {
     repoStatus.textContent = error.message;
     repoStatus.classList.add("error");
   } finally {
     repoSubmit.disabled = false;
+    state.savingSetup = false;
+    renderSetup();
   }
 }
 
@@ -1044,6 +1119,8 @@ async function executeJql(event) {
     if (queryVersion !== issueQueryVersion) return;
     state.jql = result.jql;
     state.issues = result.issues;
+    state.issueSearchSucceeded = true;
+    renderSetup();
     jqlInput.value = result.jql;
     renderIssues();
     jqlStatus.textContent = `${result.issues.length} issue${result.issues.length === 1 ? "" : "s"} found.`;
@@ -1075,6 +1152,8 @@ document.querySelectorAll(".tab").forEach((tab) => {
 repoForm.addEventListener("submit", saveSourceRepoPath);
 repoPathInput.addEventListener("input", () => {
   repoSettingsLoaded = true;
+  state.setupDirty.repository = true;
+  renderSetup();
   repoSubmit.textContent = "Verify & Save";
   repoStatus.textContent = "";
   repoStatus.classList.remove("success", "error");
@@ -1082,6 +1161,8 @@ repoPathInput.addEventListener("input", () => {
 jiraUrlForm.addEventListener("submit", saveJiraBaseUrl);
 jiraUrlForm.addEventListener("input", () => {
   jiraSettingsLoaded = true;
+  state.setupDirty.jira = true;
+  renderSetup();
   jiraUrlSaved = false;
   jiraUrlSubmit.disabled = false;
   jiraUrlSubmit.textContent = "Verify & Save";
@@ -1090,6 +1171,9 @@ jiraUrlForm.addEventListener("input", () => {
 });
 jenkinsForm.addEventListener("submit", saveJenkinsConfiguration);
 jenkinsForm.addEventListener("input", () => {
+  jenkinsSettingsLoaded = true;
+  state.setupDirty.jenkins = true;
+  renderSetup();
   jenkinsSubmit.textContent = "Verify & Save";
   jenkinsStatus.textContent = "";
   jenkinsStatus.classList.remove("success", "error");
@@ -1101,6 +1185,14 @@ jenkinsBuildTarget.addEventListener("change", () => {
 jenkinsBuildTrigger.addEventListener("click", () => triggerManualJenkinsBuild("branch"));
 jenkinsNormalTrigger.addEventListener("click", () => triggerManualJenkinsBuild("pipeline"));
 jqlForm.addEventListener("submit", executeJql);
+editConfiguration.addEventListener("click", () => {
+  state.editingSetup = true;
+  renderSetup();
+});
+finishConfiguration.addEventListener("click", () => {
+  state.editingSetup = false;
+  renderSetup();
+});
 renderIssues();
 
 refresh();

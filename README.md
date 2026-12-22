@@ -74,11 +74,11 @@ tabs.
   This does not create a pull request. The agent itself still cannot commit or
   push. Each later accepted revision must be pushed again before it can be
   built.
-- The **Jenkins builds** page has one build button and status. With the default
-  target it triggers a regular Pipeline job, which builds the latest revision
-  configured in Jenkins. Selecting a branch instead triggers that branch's
+- The **Jenkins builds** page can trigger a regular Pipeline or freestyle job,
+  which builds the latest revision configured in Jenkins. Selecting a branch
+  instead triggers that branch's
   discovered multibranch job. These builds do not require a pull request or a
-  Jenkins webhook. Jenkins access is optional and configured with an OS
+  Jenkins webhook. Jenkins access is configured with an OS
   keyring token.
 - Creating or updating a GitHub pull request is a separate, optional action
   from the accepted run's publishing step. The PR includes the Jira issue key
@@ -100,8 +100,8 @@ local machine.
 - GitHub Copilot CLI installed and authenticated for agent runs.
 - Jira Cloud API token stored in the local OS keyring.
 - On Linux, `secret-tool` from the `libsecret-tools` package.
-- Optional: Jenkins HTTPS URL, a regular Pipeline job and/or a multibranch
-  pipeline job, and a Jenkins API token with permission to read and build them.
+- Jenkins HTTPS URL, a regular Pipeline or freestyle job, and a Jenkins API
+  token with permission to read and build it. A multibranch job is optional.
 
 ## Configure
 
@@ -180,23 +180,23 @@ choose **Verify & Save**. The app validates the token before saving the URL and
 project key locally and the token to the OS keyring; the token is never stored
 in SQLite, browser storage, logs, or the
 configuration response. Leave the token field blank to use the existing
-keyring token. Jira email and project key remain environment-configured.
+keyring token. Saved Jira email and project key override environment values.
 Replacing a token through the UI takes effect immediately; a manual keyring
 replacement requires restarting the dashboard because the Jira client caches
 the current token.
 
-Jenkins configuration is optional. Use the **Jenkins connection** card to enter
-the URL, optional normal and multibranch job paths, username, API token, and,
+Use the **Jenkins connection** card to enter
+the URL, normal job path, optional multibranch job path, username, API token, and,
 if the normal job uses a remote build token, its separate job build token.
 Then choose **Verify & Save**. The normal job path powers the
 normal build. The multibranch path populates the optional branch
-dropdown. Both paths can be left blank; verification then checks the Jenkins
-identity endpoint. Supplied paths are checked through their Jenkins API
+dropdown. Supplied paths are checked through their Jenkins API
 endpoints. Verification never queues a build and does not prove that the
 account has build permission. The URL, job paths, and username are stored in
 the local settings database, while tokens are stored only in the OS keyring.
 The job build token is scoped to the Jenkins URL and normal job path. Leave
-token fields blank to use the existing keyring tokens. Values saved in the
+token fields blank to use the existing keyring tokens. The job build token is
+visible while entering it but is not displayed again after saving. Values saved in the
 UI override the corresponding Jenkins environment variables on future launches.
 
 The normal build supports Pipeline and freestyle jobs. When a job build token
@@ -229,7 +229,7 @@ Authenticate GitHub CLI with `gh auth login`, then configure Git to use that
 authentication for pushes with `gh auth setup-git`. Git pushes the accepted
 branch only after the user explicitly selects **Push accepted branch to
 GitHub**. A separate action can create or update its pull request. Open
-**Jenkins builds** at any time to trigger the default Pipeline or choose a
+**Jenkins builds** after searching issues to trigger the default Pipeline or choose a
 discovered branch; neither a PR nor a Jenkins webhook is required. LoopRunner
 does not push runs with failed focused verification. The
 current Bubble Sort `Jenkinsfile` runs the software quality gate only; it does
@@ -245,9 +245,15 @@ python3 app.py
 
 Open <http://127.0.0.1:8765>. In **Project configuration**, enter the absolute
 path to the local Git checkout in **Source repository** and select
-**Verify & Save**. Enter a Jira site URL and select **Verify & Save** to verify
-and persist the site. In **Issue tracking**, enter a JQL expression and select
-**Search issues**; then choose an agent and select **Assign**. Open
+**Verify & Save**. Next verify and save the Jira connection, then the Jenkins
+connection with a normal job path. Each section unlocks after the previous
+one succeeds. Environment-provided settings must also be verified and saved
+through this page. Once configuration is complete, the form locks; select
+**Edit configuration** to change it and **Done editing** to lock it again.
+Successful configuration changes require a new issue search.
+In **Issue tracking**, enter a JQL expression and select **Search issues**.
+A successful search, including one with no results, enables the remaining
+pages until the dashboard is reloaded. Then choose an agent and select **Assign**. Open
 **Agent runs**, review the selected issue, and choose **Approve & start** to
 create its isolated worktree and run Copilot.
 For each Jira issue, add a new GoogleTest case whose test name contains its
@@ -257,7 +263,7 @@ executed by the orchestrator. Review the changed-file list and patch preview in
 the run detail, even when the run reports failure. After a successful run,
 accept the fix to open the focused publishing step. Push the accepted branch
 there if needed; creating a PR is optional and available separately. Open
-**Jenkins builds** at any time to trigger the base Pipeline or select a
+**Jenkins builds** after the issue search to trigger the base Pipeline or select a
 discovered branch, then read the build status on that page. Use **Back to run
 details** to return to the patch and logs. The PR title and body identify and
 link the Jira issue, allowing Jira/GitHub development integrations to

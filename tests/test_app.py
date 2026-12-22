@@ -792,6 +792,36 @@ class JiraUrlConfigTests(unittest.TestCase):
         restarted = Orchestrator(self.config)
         self.assertEqual(repository.resolve(), restarted.config.repo_path)
 
+    def test_setup_completion_requires_saved_verified_settings_and_normal_job(self):
+        orchestrator = Orchestrator(self.config)
+        self.assertEqual(
+            {"repository": False, "jira": False, "jenkins": False},
+            orchestrator.verified_setup(),
+        )
+        orchestrator.set_source_repo_path(str(self.config.repo_path))
+        with patch.object(JiraClient, "validate_credentials"):
+            orchestrator.set_jira_configuration(
+                self.config.jira_base_url, None,
+                self.config.jira_project_key, self.config.jira_email,
+            )
+        with patch.object(JenkinsClient, "validate_credentials"):
+            orchestrator.set_jenkins_configuration(
+                "https://jenkins.example", "job/branches", "tester",
+            )
+        self.assertEqual(
+            {"repository": True, "jira": True, "jenkins": False},
+            orchestrator.verified_setup(),
+        )
+        with patch.object(JenkinsClient, "validate_credentials"):
+            orchestrator.set_jenkins_configuration(
+                "https://jenkins.example", "job/branches", "tester",
+                pipeline_job_path_value="job/normal",
+            )
+        self.assertEqual(
+            {"repository": True, "jira": True, "jenkins": True},
+            Orchestrator(self.config).verified_setup(),
+        )
+
     def test_source_repository_path_must_be_an_absolute_git_checkout(self):
         with self.assertRaisesRegex(AppError, "absolute path"):
             normalize_source_repo_path("relative/repository")

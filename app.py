@@ -3715,6 +3715,18 @@ class Orchestrator:
             self.runner.config = config
         return repo_path
 
+    def verified_setup(self) -> dict[str, bool]:
+        repo = self.store.get_setting("source_repo_path")
+        jira = [self.store.get_setting(key) for key in
+                ("jira_base_url", "jira_project_key", "jira_email")]
+        jenkins = [self.store.get_setting(key) for key in
+                   ("jenkins_url", "jenkins_username", "jenkins_pipeline_job_path")]
+        return {
+            "repository": bool(repo and self.config.repo_path.is_dir()),
+            "jira": all(jira),
+            "jenkins": all(jenkins),
+        }
+
     def create_assignment(self, data: dict[str, Any]) -> dict[str, Any]:
         issue_key = data.get("issueKey")
         agent = data.get("agent")
@@ -3806,6 +3818,7 @@ def make_handler(orchestrator: Orchestrator, web_root: Path, port: int) -> type[
                 self._send_json(
                     {
                         "status": "ok",
+                        "verifiedSetup": orchestrator.verified_setup(),
                         "jiraConfigured": bool(
                             orchestrator.config.jira_base_url
                             and orchestrator.config.jira_project_key
