@@ -202,7 +202,7 @@ class JiraAuthenticationTests(unittest.TestCase):
         self.client._token = "test-token"
         with tempfile.TemporaryDirectory() as temp_dir:
             destination = Path(temp_dir)
-            with patch("app.urlopen", return_value=io.BytesIO(payload)) as open_url:
+            with patch("looprunner.jira.urlopen", return_value=io.BytesIO(payload)) as open_url:
                 paths = self.client.download_attachments(
                     [
                         {
@@ -245,7 +245,7 @@ class JiraAuthenticationTests(unittest.TestCase):
             ("BS-3-fix.patch", "text/x-diff", b"diff --git a/file b/file"),
         ]
 
-        with patch("app.urlopen", return_value=io.BytesIO(response_body)) as open_url:
+        with patch("looprunner.jira.urlopen", return_value=io.BytesIO(response_body)) as open_url:
             result = self.client.upload_attachments(
                 "BS-3",
                 artifacts,
@@ -274,7 +274,7 @@ class JiraAuthenticationTests(unittest.TestCase):
             "content": [{"type": "paragraph", "content": [{"type": "text", "text": "Uploaded"}]}],
         }
 
-        with patch("app.urlopen", return_value=io.BytesIO(response_body)) as open_url:
+        with patch("looprunner.jira.urlopen", return_value=io.BytesIO(response_body)) as open_url:
             result = self.client.add_comment(
                 "BS-3",
                 body,
@@ -293,7 +293,7 @@ class JiraAuthenticationTests(unittest.TestCase):
     def test_attachment_content_url_must_belong_to_the_configured_jira_site(self):
         self.client._token = "test-token"
         with tempfile.TemporaryDirectory() as temp_dir:
-            with patch("app.urlopen") as open_url:
+            with patch("looprunner.jira.urlopen") as open_url:
                 with self.assertRaises(AppError):
                     self.client.download_attachments(
                         [
@@ -457,7 +457,7 @@ class JenkinsClientTests(unittest.TestCase):
         response.__enter__.return_value = response
         with (
             patch.object(self.client, "_get_token", return_value="not-a-real-token"),
-            patch("app.urlopen", return_value=response) as open_url,
+            patch("looprunner.jenkins.urlopen", return_value=response) as open_url,
         ):
             self.client._authorized_request("https://jenkins.example/ci/api/json")
 
@@ -626,7 +626,7 @@ class JenkinsClientTests(unittest.TestCase):
                 with (
                     patch.object(self.client, "_get_token", return_value="not-a-real-token"),
                     patch(
-                        "app.urlopen",
+                        "looprunner.jenkins.urlopen",
                         side_effect=HTTPError(
                             "https://jenkins.example/ci/api/json",
                             status,
@@ -745,7 +745,7 @@ class JiraUrlConfigTests(unittest.TestCase):
         orchestrator = Orchestrator(self.config)
         with (
             patch.object(JiraClient, "_request_json", return_value={}) as request,
-            patch("app.store_keyring_secret") as store_secret,
+            patch("looprunner.orchestrator.store_keyring_secret") as store_secret,
         ):
             result = orchestrator.set_jira_configuration(
                 "https://new-site.atlassian.net",
@@ -774,7 +774,7 @@ class JiraUrlConfigTests(unittest.TestCase):
                 "_request_json",
                 side_effect=AppError("Jira rejected credentials.", 502),
             ),
-            patch("app.store_keyring_secret") as store_secret,
+            patch("looprunner.orchestrator.store_keyring_secret") as store_secret,
         ):
             with self.assertRaises(AppError):
                 orchestrator.set_jira_configuration(
@@ -916,7 +916,7 @@ class JenkinsConfigTests(unittest.TestCase):
         orchestrator = Orchestrator(self.config)
         with (
             patch.object(JenkinsClient, "validate_credentials") as validate,
-            patch("app.store_keyring_secret") as store_secret,
+            patch("looprunner.orchestrator.store_keyring_secret") as store_secret,
         ):
             result = orchestrator.set_jenkins_configuration(
                 "https://jenkins.example/ci/",
@@ -953,7 +953,7 @@ class JenkinsConfigTests(unittest.TestCase):
         orchestrator = Orchestrator(self.config)
         with (
             patch.object(JenkinsClient, "validate_credentials"),
-            patch("app.store_keyring_secret") as store_secret,
+            patch("looprunner.orchestrator.store_keyring_secret") as store_secret,
         ):
             result = orchestrator.set_jenkins_configuration(
                 "https://jenkins.example", "", "tester", None,
@@ -987,7 +987,7 @@ class JenkinsConfigTests(unittest.TestCase):
                 "validate_credentials",
                 side_effect=AppError("Jenkins rejected credentials.", 502),
             ),
-            patch("app.store_keyring_secret") as store_secret,
+            patch("looprunner.orchestrator.store_keyring_secret") as store_secret,
         ):
             with self.assertRaises(AppError):
                 orchestrator.set_jenkins_configuration(
@@ -1006,7 +1006,7 @@ class JenkinsConfigTests(unittest.TestCase):
         orchestrator = Orchestrator(self.config)
         with (
             patch.object(JenkinsClient, "validate_credentials") as validate,
-            patch("app.store_keyring_secret") as store_secret,
+            patch("looprunner.orchestrator.store_keyring_secret") as store_secret,
         ):
             result = orchestrator.set_jenkins_configuration(
                 "https://jenkins.example",
@@ -1097,6 +1097,25 @@ class JenkinsConfigTests(unittest.TestCase):
 
 
 class HttpResponseTests(unittest.TestCase):
+    def test_serves_jenkins_module_without_exposing_other_files(self):
+        with tempfile.TemporaryDirectory() as directory:
+            web_root = Path(directory)
+            (web_root / "jenkins.js").write_text("export const ready = true;")
+            handler = object.__new__(make_handler(None, web_root, 8765))
+            handler.send_response = Mock()
+            handler.send_header = Mock()
+            handler.end_headers = Mock()
+            handler.send_error = Mock()
+            handler.wfile = io.BytesIO()
+
+            handler._serve_static("/jenkins.js")
+
+            handler.send_response.assert_called_once_with(200)
+            handler.send_header.assert_any_call("Content-Type", "text/javascript; charset=utf-8")
+            self.assertEqual(b"export const ready = true;", handler.wfile.getvalue())
+            handler._serve_static("/../app.py")
+            handler.send_error.assert_called_once_with(404)
+
     def account_manager(self, orchestrator):
         accounts = Mock()
         accounts.session.return_value = ("user-id", "user@example.com")
@@ -1546,7 +1565,7 @@ class AccountTests(unittest.TestCase):
         with (
             patch.object(JiraClient, "validate_credentials"),
             patch.object(JenkinsClient, "validate_credentials"),
-            patch("app.store_keyring_secret") as store_secret,
+            patch("looprunner.orchestrator.store_keyring_secret") as store_secret,
         ):
             for user_id in (first_id, second_id):
                 profile = self.accounts.profile(user_id)
@@ -1584,7 +1603,7 @@ class AccountTests(unittest.TestCase):
         with (
             patch.object(JiraClient, "validate_credentials"),
             patch.object(JenkinsClient, "validate_credentials"),
-            patch("app.store_keyring_secret"),
+            patch("looprunner.orchestrator.store_keyring_secret"),
         ):
             profile.set_jira_configuration(
                 "https://example.atlassian.net", "jira-token", "TEST", "jira@example.com"
@@ -1596,7 +1615,7 @@ class AccountTests(unittest.TestCase):
         run = profile.store.create_run("BS-1", "Example", "github-copilot")
         profile.store.transition(run["id"], "failed")
 
-        with patch("app.clear_keyring_service") as clear:
+        with patch("looprunner.orchestrator.clear_keyring_service") as clear:
             status, _, body = self.request("POST", "/api/config/reset", cookie=first_cookie)
 
         self.assertEqual((200, {"status": "reset"}), (status, body))
@@ -1626,7 +1645,7 @@ class AccountTests(unittest.TestCase):
         user_id = self.accounts.session(cookie.split("=", 1)[1])[0]
         profile = self.accounts.profile(user_id)
         run = profile.store.create_run("BS-1", "Example", "github-copilot")
-        with patch("app.clear_keyring_service") as clear:
+        with patch("looprunner.orchestrator.clear_keyring_service") as clear:
             self.assertEqual(409, self.request("POST", "/api/config/reset", cookie=cookie)[0])
             clear.assert_not_called()
             profile.store.transition(run["id"], "failed")
@@ -1641,7 +1660,7 @@ class AccountTests(unittest.TestCase):
         repository = Path(self.temp_dir.name) / "repo"
         subprocess.run(["git", "init", "-q", str(repository)], check=True)
         profile.set_source_repo_path(str(repository))
-        with patch("app.clear_keyring_service", side_effect=[None, AppError("Keyring locked.", 503)]):
+        with patch("looprunner.orchestrator.clear_keyring_service", side_effect=[None, AppError("Keyring locked.", 503)]):
             status, _, result = self.request("POST", "/api/config/reset", cookie=cookie)
         self.assertEqual(503, status)
         self.assertIn("already have been removed", result["error"])

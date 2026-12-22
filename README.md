@@ -243,8 +243,17 @@ these paths.
 
 ```sh
 python3 -m unittest discover -s tests -v
-python3 -m py_compile app.py tests/test_app.py
+python3 -m compileall -q app.py looprunner tests
 ```
+
+## Code organization
+
+`app.py` remains the startup entry point. The `looprunner/` package separates
+HTTP handling, accounts, persistence, the orchestration workflow, and the Jira
+and Jenkins clients. The Jenkins dashboard controller lives in `web/jenkins.js`.
+The run workflow and the remaining dashboard code have not yet been split into
+smaller components. Integrations are still selected in code; a provider
+registry and configurable plug-in support are not yet implemented.
 
 ## Security notes
 
