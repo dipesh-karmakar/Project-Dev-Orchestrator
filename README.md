@@ -83,7 +83,7 @@ tabs.
 - Creating or updating a GitHub pull request is a separate, optional action
   from the accepted run's publishing step. The PR includes the Jira issue key
   and link.
-- The dashboard binds to `127.0.0.1`; it does not expose a network listener.
+- Native mode binds to `127.0.0.1`; Docker mode publishes only to host loopback.
 
 This is an early prototype, not a production service. Accounts provide separate
 application profiles, not an OS security boundary: anyone with access to the
@@ -92,7 +92,7 @@ Repositories and external Jira, GitHub, and Jenkins resources can still be
 shared. Run it only on a trusted local machine. There is no password recovery,
 general Jira issue editing/comments, automated webhook, or worktree cleanup UI.
 
-## Requirements
+## Native requirements
 
 - Python 3.10 or later (standard library only).
 - Git.
@@ -193,6 +193,78 @@ stage/agent before treating a build result as hardware validation.
 
 ## Run
 
+### Docker (Windows or Linux)
+
+Docker Desktop on Windows (using Linux containers) or Docker Engine with
+Compose on Linux can run LoopRunner, Copilot, Git, the C++ build tools, and an
+isolated GNOME keyring in **one container**. Docker Engine 28 or newer is
+recommended for loopback-only port publishing. Do not mount the Docker socket
+or your host home directory.
+
+Set `LOOPRUNNER_REPOSITORY` to an existing Git checkout, then build and start
+the application. For example, in Windows PowerShell:
+
+```powershell
+$env:LOOPRUNNER_REPOSITORY = (Resolve-Path 'C:\path\to\your\repository').Path
+docker compose build
+docker compose run --rm --name looprunner --service-ports app
+```
+
+On Linux:
+
+```sh
+export LOOPRUNNER_REPOSITORY="$(realpath /path/to/your/repository)"
+docker compose build
+docker compose run --rm --name looprunner --service-ports app
+```
+
+Enter and confirm a keyring password of at least eight characters at the hidden
+prompts on first start, and enter the same password on every later start.
+The password is not stored by the application;
+there is no keyring password recovery. Keep the terminal open while using the
+app. Stop the container with Ctrl+C after active runs finish, or with
+`docker stop looprunner` from another terminal. Do not run multiple instances
+against the same data. The dashboard is published only on host loopback at
+<http://127.0.0.1:8765>. To use another port, set `LOOPRUNNER_PORT` in the
+same terminal before starting.
+
+In another terminal, authenticate the tools *inside* the running container:
+
+```sh
+docker exec -it looprunner gh auth login
+docker exec -it looprunner gh auth setup-git
+docker exec -it looprunner copilot
+```
+
+Use the Copilot CLI `/login` command if prompted, then exit the CLI. Configure
+Git's user name and email inside the container before publishing, for example
+with `docker exec -it looprunner git config --global user.name "Your Name"`
+and the equivalent `user.email` command. No host GitHub credentials or OS
+keyring are automatically imported.
+
+In the dashboard set **Source repository** to `/workspace/repo`. Only the
+checkout selected in `LOOPRUNNER_REPOSITORY` is mounted there. It must be
+writable by the container's user (UID 1000 on Linux); use an ordinary Git
+checkout, not a linked worktree referencing Git metadata outside the mount.
+The checkout can be modified by Git and agent-related operations. Docker
+named volumes persist account data, the container keyring, GitHub CLI
+configuration, and worktrees across container recreation. Back up these
+volumes and the keyring password; `docker compose down -v` deletes the volumes.
+Worktree metadata contains container paths, so do not manipulate these
+worktrees directly with host Git.
+
+This is not a security boundary between app accounts or between the agent and
+the app: both run as the same container user, with access to the mounted
+repository and the container's data. The app's HTTP listener is reachable
+from containers on the same Docker network. Use it only on a trusted machine.
+Jira and Jenkins credentials are stored in the container keyring and must be
+entered again; native keyring entries and account data are not migrated.
+Jenkins must be reachable from the container via HTTPS. Host `localhost`
+inside the container is not the Windows or Linux host; a Jenkins server bound
+only to the host's loopback is not directly reachable.
+
+### Native Linux
+
 ```sh
 cd /home/basilisk/Project-Dev-Orchestrator
 python3 app.py
@@ -257,7 +329,8 @@ registry and configurable plug-in support are not yet implemented.
 
 ## Security notes
 
-- This app intentionally supports only a local loopback listener.
+- Native mode listens on loopback. Docker mode listens on the container
+  network and publishes the dashboard only on host loopback.
 - Mutating API endpoints require a same-origin browser request.
 - Jira issue text is treated as untrusted input and inserted into the page as
   text, not HTML.

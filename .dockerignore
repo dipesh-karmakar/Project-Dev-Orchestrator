@@ -1,0 +1,20 @@
+# @file      .dockerignore
+# @brief     Restricts the Docker build context to application source.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-24
+# @version   1.0.0
+#
+# @details   Excludes local state, credentials, repositories, and test files.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
+**
+!app.py
+!looprunner/
+!looprunner/*.py
+!web/
+!web/*.html
+!web/*.js
+!web/*.css
+!docker/
+!docker/start.sh

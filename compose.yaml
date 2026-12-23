@@ -1,0 +1,34 @@
+# @file      compose.yaml
+# @brief     Runs LoopRunner in one container.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-24
+# @version   1.0.0
+#
+# @details   Persists application state and mounts one chosen repository.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
+services:
+  app:
+    build: .
+    init: true
+    stdin_open: true
+    tty: true
+    environment:
+      ORCHESTRATOR_PORT: "${LOOPRUNNER_PORT:-8765}"
+    ports:
+      - "127.0.0.1:${LOOPRUNNER_PORT:-8765}:${LOOPRUNNER_PORT:-8765}"
+    volumes:
+      - looprunner-home:/home/node
+      - looprunner-worktrees:/workspace/worktrees
+      - type: bind
+        source: "${LOOPRUNNER_REPOSITORY:?Set LOOPRUNNER_REPOSITORY to an existing Git checkout}"
+        target: /workspace/repo
+        bind:
+          create_host_path: false
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  looprunner-home:
+  looprunner-worktrees:

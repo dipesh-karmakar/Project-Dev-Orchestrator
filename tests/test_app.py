@@ -1912,6 +1912,21 @@ class ConfigTests(unittest.TestCase):
             with self.assertRaises(AppError):
                 Config.from_env()
 
+    def test_container_binding_requires_explicit_opt_in(self):
+        with patch.dict(
+            os.environ,
+            {"ORCHESTRATOR_HOST": "0.0.0.0", "ORCHESTRATOR_CONTAINER_BIND": "1"},
+            clear=True,
+        ):
+            self.assertEqual("0.0.0.0", Config.from_env().host)
+        with patch.dict(
+            os.environ,
+            {"ORCHESTRATOR_HOST": "192.0.2.1", "ORCHESTRATOR_CONTAINER_BIND": "1"},
+            clear=True,
+        ):
+            with self.assertRaises(AppError):
+                Config.from_env()
+
     def test_loads_optional_jenkins_multibranch_settings(self):
         with patch.dict(
             os.environ,

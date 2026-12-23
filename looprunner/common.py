@@ -369,8 +369,10 @@ class Config:
                 raise AppError(f"JENKINS_PIPELINE_JOB_PATH is invalid: {exc}") from exc
         if project_key and not PROJECT_KEY_RE.fullmatch(project_key):
             raise AppError("JIRA_PROJECT_KEY must contain only uppercase letters and digits.")
-        if host != "127.0.0.1":
-            raise AppError("The dashboard must bind to localhost only.")
+        if host != "127.0.0.1" and not (
+            host == "0.0.0.0" and os.environ.get("ORCHESTRATOR_CONTAINER_BIND") == "1"
+        ):
+            raise AppError("The dashboard must bind to localhost unless container binding is enabled.")
         if not 1 <= port <= 65535:
             raise AppError("ORCHESTRATOR_PORT must be between 1 and 65535.")
 
