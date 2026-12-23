@@ -1,7 +1,15 @@
-"""LoopRunner HTTP component.
+# @file      http.py
+# @brief     Serves the LoopRunner dashboard and HTTP API.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-23
+# @version   1.0.0
+#
+# @details   Routes dashboard requests and enforces local host and origin checks.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
 
-Copyright (c) 2026 Dipesh Karmakar. All rights reserved. License: GPL3.
-"""
+"""LoopRunner HTTP component."""
 
 from __future__ import annotations
 

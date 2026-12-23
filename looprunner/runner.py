@@ -1,7 +1,16 @@
-"""LoopRunner runner component.
+# @file      runner.py
+# @brief     Executes and manages approval-gated agent runs.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-23
+# @version   1.0.0
+#
+# @details   Coordinates worktrees, agent execution, verification, and
+#            explicitly approved publishing actions.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
 
-Copyright (c) 2026 Dipesh Karmakar. All rights reserved. License: GPL3.
-"""
+"""LoopRunner runner component."""
 
 from __future__ import annotations
 

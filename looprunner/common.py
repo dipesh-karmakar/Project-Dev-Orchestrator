@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 #
-# @file      app.py
-# @brief     Runs the local Jira-to-agent orchestration dashboard.
+# @file      common.py
+# @brief     Provides shared LoopRunner configuration and utilities.
 # @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
 # @date      2026-12-21
 # @version   1.0.0
 #
-# @details   Provides the local HTTP API, Jira and Jenkins clients, isolated Git
-#            worktree management, and gated Copilot run lifecycle.
+# @details   Defines application constants, configuration, validation, keyring
+#            helpers, and common error handling.
 #
 # @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
 # @license   GPL3
 
-"""Local Jira-to-agent issue dashboard."""
+"""Shared configuration and utilities for LoopRunner."""
 
 from __future__ import annotations
 

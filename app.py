@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
-"""LoopRunner entry point and compatibility imports.
+# @file      app.py
+# @brief     Starts the LoopRunner dashboard server.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-23
+# @version   1.0.0
+#
+# @details   Configures logging, account management, and the local HTTP server,
+#            and provides compatibility imports for existing callers.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
 
-Copyright (c) 2026 Dipesh Karmakar. All rights reserved. License: GPL3.
-"""
+"""LoopRunner entry point and compatibility imports."""
 
 from __future__ import annotations
 

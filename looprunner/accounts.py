@@ -1,7 +1,15 @@
-"""LoopRunner accounts component.
+# @file      accounts.py
+# @brief     Manages LoopRunner accounts and sessions.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-23
+# @version   1.0.0
+#
+# @details   Handles account authentication, session state, and user profiles.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
 
-Copyright (c) 2026 Dipesh Karmakar. All rights reserved. License: GPL3.
-"""
+"""LoopRunner accounts component."""
 
 from __future__ import annotations
 

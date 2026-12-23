@@ -1,7 +1,15 @@
-"""LoopRunner storage component.
+# @file      storage.py
+# @brief     Persists LoopRunner runs and configuration.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-23
+# @version   1.0.0
+#
+# @details   Stores run state, logs, settings, and manual Jenkins builds in SQLite.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
 
-Copyright (c) 2026 Dipesh Karmakar. All rights reserved. License: GPL3.
-"""
+"""LoopRunner storage component."""
 
 from __future__ import annotations
 

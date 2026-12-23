@@ -1,7 +1,14 @@
 /**
- * Jenkins build controls for the LoopRunner dashboard.
- * Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
- * License: GPL3
+ * @file      jenkins.js
+ * @brief     Controls Jenkins builds in the LoopRunner dashboard.
+ * @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+ * @date      2026-12-23
+ * @version   1.0.0
+ *
+ * @details   Loads Jenkins branches and build status and handles build actions.
+ *
+ * @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+ * @license   GPL3
  */
 
 export function createJenkinsController({

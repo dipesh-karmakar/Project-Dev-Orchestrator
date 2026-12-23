@@ -1,7 +1,15 @@
-"""LoopRunner Jenkins component.
+# @file      jenkins.py
+# @brief     Integrates LoopRunner with Jenkins.
+# @author    Dipesh Karmakar <dipesh.karmakar@gmail.com>
+# @date      2026-12-23
+# @version   1.0.0
+#
+# @details   Authenticates Jenkins requests and manages build operations.
+#
+# @copyright Copyright (c) 2026 Dipesh Karmakar. All rights reserved.
+# @license   GPL3
 
-Copyright (c) 2026 Dipesh Karmakar. All rights reserved. License: GPL3.
-"""
+"""LoopRunner Jenkins component."""
 
 from __future__ import annotations
 
